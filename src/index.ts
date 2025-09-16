@@ -1,0 +1,64 @@
+import 'dotenv/config';
+import slackBolt from '@slack/bolt';
+import { genkit, z } from 'genkit';
+import { googleAI } from '@genkit-ai/google-genai';
+import { startFlowServer } from '@genkit-ai/express';
+import { runFlow } from 'genkit/beta/client';
+
+async function startSlackBolt() {
+  const app = new slackBolt.App({
+    token: process.env['SLACK_BOT_TOKEN']!,
+    appToken: process.env['SLACK_APP_TOKEN']!,
+    socketMode: true,
+  });
+
+  app.event('app_mention', async ({ event, say }) => {
+    const response = await runFlow({
+      url: 'http://127.0.0.1:3400/chatFlow',
+      input: event
+    });
+
+    await say({ text: response, thread_ts: event.thread_ts || event.ts });
+  });
+
+  await app.start();
+}
+
+async function startGenkitFlow() {
+  const ai = genkit({
+    plugins: [
+      googleAI({
+        apiKey: process.env['GEMINI_API_KEY']!,
+      }),
+    ],
+  });
+
+  const chatFlow = ai.defineFlow(
+    {
+      name: 'chatFlow',
+      inputSchema: z.object({
+        text: z.string(),
+        user: z.string(),
+        ts: z.string(),
+      }),
+    },
+    async ({ text }) => (await ai.generate({
+      model: googleAI.model('gemini-2.5-flash-lite'),
+      prompt: text,
+    })).text
+  );
+
+  startFlowServer({
+    flows: [chatFlow],
+  });
+}
+
+async function main() {
+  await Promise.all([
+    startGenkitFlow(),
+    startSlackBolt()
+  ]);
+  console.log('Service Started');
+}
+
+await main().catch(console.error);

@@ -1,0 +1,24 @@
+{
+  "name": "ithelp-30days-slack-chatbot",
+  "main": "dist/index.js",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "genkit start -- bun run --watch src/index.ts",
+    "build": "bun build --compile --production --target=bun --outfile=dist/ithelp-30days-slack-chatbot ./src/index.ts",
+    "start": "./dist/ithelp-30days-slack-chatbot"
+  },
+  "devDependencies": {
+    "@slack/types": "^2.16.0",
+    "@types/node": "^22.18.5",
+    "genkit-cli": "^1.19.2"
+  },
+  "dependencies": {
+    "@genkit-ai/express": "^1.19.2",
+    "@genkit-ai/google-genai": "^1.19.2",
+    "@slack/bolt": "^4.4.0",
+    "@slack/web-api": "^7.10.0",
+    "dotenv": "^17.2.2",
+    "genkit": "^1.19.2"
+  }
+}
