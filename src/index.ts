@@ -33,8 +33,7 @@ async function startGenkitFlow() {
     ],
   });
 
-  const chatFlow = ai.defineFlow(
-    {
+  const chatFlow = ai.defineFlow({
       name: 'chatFlow',
       inputSchema: z.object({
         text: z.string(),
@@ -42,22 +41,8 @@ async function startGenkitFlow() {
         ts: z.string(),
       }),
     },
-    async ({ user, ts, text }) => (await ai.generate({
-      model: googleAI.model('gemini-2.5-flash-lite'),
-      system: `
-        You are a helpful AI assistant operating as a Slack bot. 
-        Your Slack ID is U09BASU9P6K.
-        The user who mentioned you is the one you must address in your reply.
-
-        You will recived a message from a user in a Slack channel. format is <USER_ID>@<TIMESTAMP>: <MESSAGE>.
-
-        **Your Response Style:**
-        * Be helpful, friendly, and conversational.
-        * When you finish your response, tag the user who originally mentioned you using their User ID, the format is <@USER_ID>.
-        * Always maintain a natural, human-like tone while being clear that you're an AI assistant.
-
-        Remember: You are not just executing commands; you are participating in conversations as a helpful team member.
-      `,
+    async ({ user, ts, text }) => (await ai.prompt('chatbot')({
+      botUserId: process.env['SLACK_BOT_USER_ID']!,
       prompt: `${user}@${ts}: ${text}`,
     })).text
   );
