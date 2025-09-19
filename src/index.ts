@@ -4,6 +4,8 @@ import { genkit, z } from 'genkit';
 import { googleAI } from '@genkit-ai/google-genai';
 import { startFlowServer } from '@genkit-ai/express';
 import { runFlow } from 'genkit/beta/client';
+import { organizeMessages } from './genkit/flowHandler.js';
+import { formatMessages } from './slack/messageHandler.js';
 
 async function startSlackBolt() {
   const app = new slackBolt.App({
@@ -12,10 +14,14 @@ async function startSlackBolt() {
     socketMode: true,
   });
 
-  app.event('app_mention', async ({ event, say }) => {
+  app.event('app_mention', async ({ event, say, client }) => {
+    const messages = await formatMessages(event, client);
+
     const response = await runFlow({
       url: 'http://127.0.0.1:3400/chatFlow',
-      input: event
+      input: {
+        messages,
+      }
     });
 
     await say({ text: response, thread_ts: event.thread_ts || event.ts });
@@ -34,17 +40,24 @@ async function startGenkitFlow() {
   });
 
   const chatFlow = ai.defineFlow({
-      name: 'chatFlow',
-      inputSchema: z.object({
+    name: 'chatFlow',
+    inputSchema: z.object({
+      messages: z.array(z.object({
         text: z.string(),
         user: z.string(),
         ts: z.string(),
-      }),
-    },
-    async ({ user, ts, text }) => (await ai.prompt('chatbot')({
-      botUserId: process.env['SLACK_BOT_USER_ID']!,
-      prompt: `${user}@${ts}: ${text}`,
-    })).text
+      })),
+    }),
+  },
+    async ({ messages }) => {
+      const { newMessages, history } = organizeMessages(messages);
+      return (await ai.prompt('chatbot')({
+        botUserId: process.env['SLACK_BOT_USER_ID']!,
+        prompt: newMessages,
+      }, {
+        messages: history
+      })).text;
+    }
   );
 
   startFlowServer({
