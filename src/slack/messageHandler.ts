@@ -10,13 +10,14 @@ export async function formatMessages(event: AppMentionEvent, client: WebClient):
 
     if (threadReplies.ok && threadReplies.messages) {
       return threadReplies.messages
-        .filter((message) => Boolean(message.text && message.user && message.ts))
+        .filter((message) => Boolean(message.text && message.user && message.ts) 
+          && parseFloat(message.ts!) <= parseFloat(event.ts))
         .map((message) => ({ text: message.text!, user: message.user!, ts: message.ts! }));
     }
   }
 
   if (event.text && event.user && event.ts) {
-    return [{ text: event.text, user: event.user, ts: event.ts }];
+    return [{ text: event.text, user: event.user, ts: event.ts! }];
   }
 
   return [];
