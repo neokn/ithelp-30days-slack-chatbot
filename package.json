@@ -16,6 +16,7 @@
   "dependencies": {
     "@genkit-ai/express": "^1.19.2",
     "@genkit-ai/google-genai": "^1.19.2",
+    "@genkit-ai/mcp": "^1.19.2",
     "@slack/bolt": "^4.4.0",
     "@slack/web-api": "^7.10.0",
     "dotenv": "^17.2.2",

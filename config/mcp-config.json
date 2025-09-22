@@ -1,0 +1,14 @@
+{
+    "mcpServers": {
+        "playwright": {
+            "command": "npx",
+            "args": [
+                "@playwright/mcp",
+                "--no-sandbox",
+                "--isolated",
+                "--browser", 
+                "chrome"
+            ]
+        }
+    }
+}

@@ -6,6 +6,9 @@ import { startFlowServer } from '@genkit-ai/express';
 import { runFlow } from 'genkit/beta/client';
 import { organizeMessages } from './genkit/flowHandler.js';
 import { formatMessages } from './slack/messageHandler.js';
+import { createMcpHost } from '@genkit-ai/mcp';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 
 async function startSlackBolt() {
   const app = new slackBolt.App({
@@ -39,23 +42,30 @@ async function startGenkitFlow() {
     ],
   });
 
+  const host = createMcpHost(JSON.parse(readFileSync(join(process.cwd(), 'config/mcp-config.json'), 'utf-8')));
+
   const chatFlow = ai.defineFlow({
-    name: 'chatFlow',
-    inputSchema: z.object({
-      messages: z.array(z.object({
-        text: z.string(),
-        user: z.string(),
-        ts: z.string(),
-      })),
-    }),
-  },
+      name: 'chatFlow',
+      inputSchema: z.object({
+        messages: z.array(z.object({
+          text: z.string(),
+          user: z.string(),
+          ts: z.string(),
+        })),
+      }),
+    },
     async ({ messages }) => {
       const { newMessages, history } = organizeMessages(messages);
+      const tools = await host.getActiveTools(ai);
+      const resources = await host.getActiveResources(ai);
       return (await ai.prompt('chatbot')({
         botUserId: process.env['SLACK_BOT_USER_ID']!,
         prompt: newMessages,
       }, {
-        messages: history
+        messages: history,
+        tools,
+        resources,
+        toolChoice: 'auto',
       })).text;
     }
   );
