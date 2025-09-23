@@ -6,6 +6,7 @@ config:
   topK: 30
   thinkingConfig:
     thinkingBudget: -1
+    includeThoughts: true
 input:
   schema:
     botUserId: string

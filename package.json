@@ -20,6 +20,7 @@
     "@slack/bolt": "^4.4.0",
     "@slack/web-api": "^7.10.0",
     "dotenv": "^17.2.2",
-    "genkit": "^1.19.2"
+    "genkit": "^1.19.2",
+    "slackify-markdown": "^4.5.0"
   }
 }
