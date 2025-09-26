@@ -51,7 +51,66 @@ async function startSlackBolt() {
     }
 
     const response = await result.output;
-    await say({ text: response, thread_ts: event.thread_ts || event.ts });
+    await say({ text: response.text, blocks: [
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": response.text
+        }
+      },
+      {
+        "type": "divider"
+      },
+      {
+        "type": "rich_text",
+        "elements": [
+          {
+            "type": "rich_text_section",
+            "elements": [
+              {
+                "type": "text",
+                "text": "usage:\n"
+              }
+            ]
+          },
+          {
+            "type": "rich_text_list",
+            "style": "bullet",
+            "indent": 0,
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "input tokens: " + response.usage.inputTokens
+                  }
+                ]
+              },
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "thoughts tokens: " + response.usage.thoughtsTokens
+                  }
+                ]
+              },
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "output tokens: " + response.usage.outputTokens
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ], thread_ts: event.thread_ts || event.ts });
   });
 
   await app.start();
@@ -82,6 +141,9 @@ async function startGenkitFlow() {
       const { newMessages, history } = organizeMessages(messages);
       const tools = await host.getActiveTools(ai);
       const resources = await host.getActiveResources(ai);
+      let inputTokens = 0;
+      let thoughtsTokens = 0;
+      let outputTokens = 0;
       const { stream, response } = ai.prompt('chatbot').stream({
         botUserId: process.env['SLACK_BOT_USER_ID']!,
         prompt: newMessages,
@@ -90,6 +152,15 @@ async function startGenkitFlow() {
         tools,
         resources,
         toolChoice: 'auto',
+        use: [
+          async (req, next) => {
+            const result = await next(req);
+            inputTokens += result.usage?.inputTokens ?? 0;
+            thoughtsTokens += result.usage?.thoughtsTokens ?? 0;
+            outputTokens += result.usage?.outputTokens ?? 0;
+            return result;
+          }
+        ],
       });
 
       for await (const chunk of stream) {
@@ -100,7 +171,16 @@ async function startGenkitFlow() {
         }
       }
 
-      return (await response).text;
+      const result = await response;
+
+      return {
+        text: result.text,
+        usage: {
+          inputTokens,
+          thoughtsTokens,
+          outputTokens,
+        },
+      };
     }
   );
 
