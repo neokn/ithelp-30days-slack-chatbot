@@ -1,0 +1,34 @@
+services:
+  genkit-service:
+    build:
+      context: ./GenKit
+      dockerfile: Dockerfile
+    container_name: genkit-service
+    ports:
+      - "3400:3400"
+    environment:
+      - SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GENKIT_PORT=3400
+    restart: unless-stopped
+
+  slack-service:
+    build:
+      context: ./SlackBolt
+      dockerfile: Dockerfile
+    container_name: slack-service
+    environment:
+      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+      - SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
+      - GENKIT_SERVICE_URL=http://genkit-service:3400
+    depends_on:
+      - genkit-service
+    restart: unless-stopped
+
+  playwright-mcp:
+    image: mcr.microsoft.com/playwright/mcp
+    ports:
+      - "8931:8931"
+    entrypoint: ["node"]
+    command: ["cli.js", "--headless", "--browser", "chromium", "--no-sandbox", "--port", "8931"]
+    restart: unless-stopped

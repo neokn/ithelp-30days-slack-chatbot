@@ -1,0 +1,7 @@
+{
+    "mcpServers": {
+        "playwright": {
+            "url": "http://playwright-mcp:8931/mcp"
+        }
+    }
+}

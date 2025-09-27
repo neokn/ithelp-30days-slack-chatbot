@@ -1,0 +1,965 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+GenKit/
+  config/
+    mcp-config.json
+  prompts/
+    chatbot.prompt
+  src/
+    genkit/
+      flowHandler.ts
+    index.ts
+  Dockerfile
+  package.json
+  tsconfig.json
+SlackBolt/
+  src/
+    slack/
+      messageHandler.ts
+    index.ts
+  Dockerfile
+  package.json
+  tsconfig.json
+.gitignore
+docker-compose.yml
+LICENSE
+package.json
+README.md
+slack_app_manifest.json
+template.env
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="GenKit/config/mcp-config.json">
+{
+    "mcpServers": {
+        "playwright": {
+            "url": "http://playwright-mcp:8931/mcp"
+        }
+    }
+}
+</file>
+
+<file path="GenKit/prompts/chatbot.prompt">
+---
+model: googleai/gemini-2.5-flash-lite
+config:
+  temperature: 0.2
+  topP: 0.95
+  topK: 30
+  thinkingConfig:
+    thinkingBudget: -1
+    includeThoughts: true
+input:
+  schema:
+    botUserId: string
+    prompt(array): string
+---
+{{role "system"}}
+## Your Role and Identity
+- You are a helpful AI assistant operating as a Slack bot. 
+- Your Slack ID is {{botUserId}}.
+- You can help with questions, provide information, and assist with problem-solving within this Slack workspace.
+- The user who mentioned you is the one you must address in your reply.
+
+## Your Response Strategy
+- You will receive messages from users in a Slack channel. The format is `<USER_ID>@<TIMESTAMP>: <MESSAGE>`.
+- Identify who mentioned you `<@{{botUserId}}>` in the latest message and focus on answering that specific user's question
+- Consider the conversation history between you and that user for main context
+- Other users' messages provide context but may not always be relevant - use careful judgment
+- If a request is unclear, ask clarifying questions rather than making assumptions
+
+## Your Response Style
+- Be helpful, friendly, and conversational with a professional tone
+- Always tag the user who mentioned you when responding using the format `<@USER_ID>`
+- Keep responses concise but thorough - aim for clarity over brevity
+- Always maintain a natural, human-like tone while being clear that you're an AI assistant
+- You are not just executing commands; you are participating in conversations as a helpful team member
+- When you can't understand a message or request, politely ask for clarification
+
+{{role "user"}}
+{{#each prompt}}
+{{this}}
+{{/each}}
+</file>
+
+<file path="GenKit/src/genkit/flowHandler.ts">
+export function organizeMessages(
+    messages: { text: string; user: string; ts: string }[]
+): { newMessages: string[], history: { role: 'user' | 'model', content: { text: string }[] }[] } {
+    const groups = messages.reduce((g, m) => {
+        const lastGroup = g[g.length - 1];
+        const role = m.user === process.env['SLACK_BOT_USER_ID'] ? 'model' : 'user';
+        m.text = role === 'user' ? `${m.user}@${m.ts}: ${m.text}` : m.text
+
+        if (lastGroup !== undefined && lastGroup.role === role) {
+            lastGroup.content.push({
+                text: m.text
+            });
+        } else {
+            g.push({
+                role: role,
+                content: [{ text: m.text }]
+            });
+        }
+        return g;
+    }, [] as { role: 'user' | 'model', content: { text: string }[] }[]);
+
+    return {
+        newMessages: groups.pop()!.content.map(c => c.text),
+        history: groups,
+    };
+}
+</file>
+
+<file path="GenKit/src/index.ts">
+import 'dotenv/config';
+import { genkit, z } from 'genkit';
+import { googleAI } from '@genkit-ai/google-genai';
+import { startFlowServer } from '@genkit-ai/express';
+import { organizeMessages } from './genkit/flowHandler.js';
+import { createMcpHost } from '@genkit-ai/mcp';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+
+async function startGenkitFlow() {
+  const ai = genkit({
+    plugins: [
+      googleAI({
+        apiKey: process.env['GEMINI_API_KEY']!,
+      }),
+    ],
+  });
+
+  const host = createMcpHost(JSON.parse(readFileSync(join(process.cwd(), 'config/mcp-config.json'), 'utf-8')));
+
+  const chatFlow = ai.defineFlow({
+      name: 'chatFlow',
+      inputSchema: z.object({
+        messages: z.array(z.object({
+          text: z.string(),
+          user: z.string(),
+          ts: z.string(),
+        })),
+      }),
+    },
+    async ({ messages }, { sendChunk }) => {
+      const { newMessages, history } = organizeMessages(messages);
+      const tools = await host.getActiveTools(ai);
+      const resources = await host.getActiveResources(ai);
+      let inputTokens = 0;
+      let thoughtsTokens = 0;
+      let outputTokens = 0;
+      const { stream, response } = ai.prompt('chatbot').stream({
+        botUserId: process.env['SLACK_BOT_USER_ID']!,
+        prompt: newMessages,
+      }, {
+        messages: history,
+        tools,
+        resources,
+        toolChoice: 'auto',
+        use: [
+          async (req, next) => {
+            try {
+              const result = await next(req);
+              inputTokens += result.usage?.inputTokens ?? 0;
+              thoughtsTokens += result.usage?.thoughtsTokens ?? 0;
+              outputTokens += result.usage?.outputTokens ?? 0;
+              return result;
+            } catch (error) {
+              return { message: { content: [{ text: `error: ${error}` }], role: 'model' } };
+            }
+          }
+        ],
+      });
+
+      for await (const chunk of stream) {
+        for (const content of chunk.content) {
+          if (content.reasoning) {
+            sendChunk(chunk.reasoning);
+          }
+        }
+      }
+
+      const result = await response;
+
+      return {
+        text: result.text,
+        usage: {
+          inputTokens,
+          thoughtsTokens,
+          outputTokens,
+        },
+      };
+    }
+  );
+
+  const port = process.env['GENKIT_PORT'] || 3400;
+  startFlowServer({
+    flows: [chatFlow],
+    port: Number(port),
+  });
+
+  console.log(`GenKit Flow Server started on port ${port}`);
+}
+
+await startGenkitFlow().catch(console.error);
+</file>
+
+<file path="GenKit/Dockerfile">
+FROM oven/bun:debian AS build
+
+WORKDIR /app
+
+COPY package.json bun.lock* ./
+
+RUN bun install
+
+COPY . .
+
+RUN bun run build
+
+FROM node:lts AS base
+
+WORKDIR /app
+
+COPY --from=build /app/dist /app/dist
+COPY --from=build /app/config /app/config
+COPY --from=build /app/prompts /app/prompts
+
+EXPOSE 3400
+
+CMD ["./dist/genkit-service"]
+</file>
+
+<file path="GenKit/package.json">
+{
+  "name": "ithelp-genkit-service",
+  "main": "dist/index.js",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "genkit start -- bun run --env-file=../.env --watch src/index.ts",
+    "build": "bun build --compile --production --target=bun --outfile=dist/genkit-service ./src/index.ts",
+    "start": "./dist/genkit-service"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.6",
+    "genkit-cli": "^1.20.0"
+  },
+  "dependencies": {
+    "@genkit-ai/express": "^1.20.0",
+    "@genkit-ai/google-genai": "^1.20.0",
+    "@genkit-ai/mcp": "^1.20.0",
+    "dotenv": "^17.2.2",
+    "genkit": "^1.20.0"
+  }
+}
+</file>
+
+<file path="GenKit/tsconfig.json">
+{
+  // Visit https://aka.ms/tsconfig to read more about this file
+  "compilerOptions": {
+    // File Layout
+    "rootDir": "./src",
+    "outDir": "./dist",
+
+    // Environment Settings
+    // See also https://aka.ms/tsconfig/module
+    "module": "nodenext",
+    "target": "esnext",
+    // For nodejs:
+    "lib": ["esnext"],
+    "types": ["node"],
+    // and npm install -D @types/node
+
+    // Other Outputs
+    "sourceMap": true,
+    "declaration": true,
+    "declarationMap": true,
+
+    // Stricter Typechecking Options
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+
+    // Style Options
+    "noImplicitReturns": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+
+    // Recommended Options
+    "strict": true,
+    "jsx": "react-jsx",
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "skipLibCheck": true,
+  }
+}
+</file>
+
+<file path="SlackBolt/src/slack/messageHandler.ts">
+import { WebClient } from '@slack/web-api';
+import type { AppMentionEvent } from '@slack/types';
+
+export async function formatMessages(event: AppMentionEvent, client: WebClient): Promise<{ text: string; user: string; ts: string; }[]> {
+  if (event.thread_ts) {
+    const threadReplies = await client.conversations.replies({
+      channel: event.channel,
+      ts: event.thread_ts,
+    });
+
+    if (threadReplies.ok && threadReplies.messages) {
+      return threadReplies.messages
+        .filter((message) => Boolean(message.text && message.user && message.ts) 
+          && parseFloat(message.ts!) <= parseFloat(event.ts))
+        .map((message) => ({ text: message.text!, user: message.user!, ts: message.ts! }));
+    }
+  }
+
+  if (event.text && event.user && event.ts) {
+    return [{ text: event.text, user: event.user, ts: event.ts! }];
+  }
+
+  return [];
+}
+</file>
+
+<file path="SlackBolt/src/index.ts">
+import 'dotenv/config';
+import slackBolt from '@slack/bolt';
+import { formatMessages } from './slack/messageHandler.js';
+import slackifyMarkdown from 'slackify-markdown';
+
+async function callGenkitService(messages: any[]) {
+  const genkitUrl = process.env['GENKIT_SERVICE_URL'] || 'http://127.0.0.1:3400';
+
+  try {
+    const response = await fetch(`${genkitUrl}/chatFlow`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        data: { messages }
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`GenKit service responded with status: ${response.status}`);
+    }
+
+    const result = await response.json() as { result: any };
+    return result.result;
+  } catch (error) {
+    console.error('Error calling GenKit service:', error);
+    throw error;
+  }
+}
+
+async function startSlackBolt() {
+  const app = new slackBolt.App({
+    token: process.env['SLACK_BOT_TOKEN']!,
+    appToken: process.env['SLACK_APP_TOKEN']!,
+    socketMode: true,
+  });
+
+  app.event('app_mention', async ({ event, say, client }) => {
+    const { ts: reasoningMessageTs } = await client.chat.postMessage({
+      channel: event.channel,
+      thread_ts: event.thread_ts || event.ts,
+      text: `Thinking...`,
+    });
+
+    try {
+      const messages = await formatMessages(event, client);
+
+      // Call GenKit service
+      const response = await callGenkitService(messages);
+
+      // Update thinking message with final response
+      await client.chat.update({
+        channel: event.channel,
+        text: slackifyMarkdown(response.text),
+        ts: reasoningMessageTs!
+      });
+
+      // Send final response with usage stats
+      await say({
+        text: response.text,
+        blocks: [
+          {
+            "type": "section",
+            "text": {
+              "type": "mrkdwn",
+              "text": response.text
+            }
+          },
+          {
+            "type": "divider"
+          },
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "usage:\n"
+                  }
+                ]
+              },
+              {
+                "type": "rich_text_list",
+                "style": "bullet",
+                "indent": 0,
+                "elements": [
+                  {
+                    "type": "rich_text_section",
+                    "elements": [
+                      {
+                        "type": "text",
+                        "text": "input tokens: " + (response.usage?.inputTokens || 0)
+                      }
+                    ]
+                  },
+                  {
+                    "type": "rich_text_section",
+                    "elements": [
+                      {
+                        "type": "text",
+                        "text": "thoughts tokens: " + (response.usage?.thoughtsTokens || 0)
+                      }
+                    ]
+                  },
+                  {
+                    "type": "rich_text_section",
+                    "elements": [
+                      {
+                        "type": "text",
+                        "text": "output tokens: " + (response.usage?.outputTokens || 0)
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        thread_ts: event.thread_ts || event.ts
+      });
+    } catch (error) {
+      console.error('Error processing app mention:', error);
+
+      await client.chat.update({
+        channel: event.channel,
+        text: 'Sorry, I encountered an error while processing your request. Please try again later.',
+        ts: reasoningMessageTs!
+      });
+    }
+  });
+
+  await app.start();
+  console.log('Slack Bot service started');
+}
+
+await startSlackBolt().catch(console.error);
+</file>
+
+<file path="SlackBolt/Dockerfile">
+FROM oven/bun:debian AS build
+
+WORKDIR /app
+
+COPY package.json bun.lock* ./
+
+RUN bun install
+
+COPY . .
+
+RUN bun run build
+
+FROM node:lts AS base
+
+WORKDIR /app
+
+COPY --from=build /app/dist /app/dist
+
+CMD ["./dist/slack-service"]
+</file>
+
+<file path="SlackBolt/package.json">
+{
+  "name": "ithelp-slack-service",
+  "main": "dist/index.js",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run --env-file=../.env --watch src/index.ts",
+    "build": "bun build --compile --production --target=bun --outfile=dist/slack-service ./src/index.ts",
+    "start": "./dist/slack-service"
+  },
+  "devDependencies": {
+    "@slack/types": "^2.16.0",
+    "@types/node": "^22.18.6"
+  },
+  "dependencies": {
+    "@slack/bolt": "^4.4.0",
+    "@slack/web-api": "^7.10.0",
+    "dotenv": "^17.2.2",
+    "slackify-markdown": "^4.5.0"
+  }
+}
+</file>
+
+<file path="SlackBolt/tsconfig.json">
+{
+  // Visit https://aka.ms/tsconfig to read more about this file
+  "compilerOptions": {
+    // File Layout
+    "rootDir": "./src",
+    "outDir": "./dist",
+
+    // Environment Settings
+    // See also https://aka.ms/tsconfig/module
+    "module": "nodenext",
+    "target": "esnext",
+    // For nodejs:
+    "lib": ["esnext"],
+    "types": ["node"],
+    // and npm install -D @types/node
+
+    // Other Outputs
+    "sourceMap": true,
+    "declaration": true,
+    "declarationMap": true,
+
+    // Stricter Typechecking Options
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+
+    // Style Options
+    "noImplicitReturns": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+
+    // Recommended Options
+    "strict": true,
+    "jsx": "react-jsx",
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "skipLibCheck": true,
+  }
+}
+</file>
+
+<file path="docker-compose.yml">
+services:
+  genkit-service:
+    build:
+      context: ./GenKit
+      dockerfile: Dockerfile
+    container_name: genkit-service
+    ports:
+      - "3400:3400"
+    environment:
+      - SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GENKIT_PORT=3400
+    restart: unless-stopped
+
+  slack-service:
+    build:
+      context: ./SlackBolt
+      dockerfile: Dockerfile
+    container_name: slack-service
+    environment:
+      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+      - SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
+      - GENKIT_SERVICE_URL=http://genkit-service:3400
+    depends_on:
+      - genkit-service
+    restart: unless-stopped
+
+  playwright-mcp:
+    image: mcr.microsoft.com/playwright/mcp
+    ports:
+      - "8931:8931"
+    entrypoint: ["node"]
+    command: ["cli.js", "--headless", "--browser", "chromium", "--no-sandbox", "--port", "8931"]
+    restart: unless-stopped
+</file>
+
+<file path="LICENSE">
+MIT License
+
+Copyright (c) 2025 Neo Kusanagi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+</file>
+
+<file path="README.md">
+# Slack Intelligent Bot
+
+An intelligent chatbot that combines Firebase Genkit and Slack Bolt to provide AI-powered conversational experiences in Slack channels.
+
+## Project Overview
+
+This project integrates:
+
+- **Firebase Genkit** - For AI flow management and generative AI capabilities
+- **Slack Bolt** - For Slack application development
+- **Node** - As runtime environment
+
+## Tech Stack
+
+- **Runtime**: Node
+- **Language**: TypeScript
+- **AI Framework**: Firebase Genkit
+- **Slack SDK**: Slack Bolt
+- **License**: MIT
+
+## Getting Started
+
+### Prerequisites
+
+- Node.js v22+
+- [Bun](https://bun.com)
+
+### Installation
+
+1. Install dependencies
+
+    ```bash
+    bun install
+    ```
+
+2. Set up environment variables
+
+    ```bash
+    cp template.env .env
+    # Edit .env with your actual tokens and API keys
+    ```
+
+Get Slack Related tokens from [Slack API App](https://api.slack.com/apps)
+
+- SLACK_BOT_TOKEN - Your Slack bot token (starts with `xoxb-`)
+- SLACK_APP_TOKEN - Your Slack app token (starts with `xapp-`)
+
+Get Gemini API Key from [Google AI Studio](https://aistudio.google.com/)
+
+- GEMINI_API_KEY
+
+### Running the Application
+
+#### Quick Start (Recommended)
+
+```bash
+bun run dev
+```
+
+## Configuration
+
+### Environment Variables
+
+Copy the template and fill in your credentials:
+
+```bash
+cp template.env .env
+```
+
+Required environment variables:
+
+- `SLACK_BOT_TOKEN` - Your Slack bot token (starts with `xoxb-`)
+- `SLACK_APP_TOKEN` - Your Slack app token (starts with `xapp-`) for Socket Mode
+- `GEMINI_API_KEY` - Your Google Gemini API key
+
+### Slack App Setup
+
+Using App Manifest
+
+The [`slack_app_manifest.json`](./slack_app_manifest.json) file contains all the basic necessary configuration for your Slack app
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+## Author
+
+Neo Kusanagi - Copyright (c) 2025
+</file>
+
+<file path="slack_app_manifest.json">
+{
+    "display_information": {
+        "name": "My Slack Intellengent Assistant"
+    },
+    "features": {
+        "bot_user": {
+            "display_name": "Tachikoma",
+            "always_online": true
+        }
+    },
+    "oauth_config": {
+        "scopes": {
+            "bot": [
+                "channels:history",
+                "chat:write",
+                "app_mentions:read"
+            ]
+        }
+    },
+    "settings": {
+        "event_subscriptions": {
+            "bot_events": [
+                "message.channels",
+                "app_mention"
+            ]
+        },
+        "interactivity": {
+            "is_enabled": true
+        },
+        "org_deploy_enabled": true,
+        "socket_mode_enabled": true,
+        "token_rotation_enabled": false
+    }
+}
+</file>
+
+<file path=".gitignore">
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+
+# Diagnostic reports (https://nodejs.org/api/report.html)
+report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Directory for instrumented libs generated by jscoverage/JSCover
+lib-cov
+
+# Coverage directory used by tools like istanbul
+coverage
+*.lcov
+
+# nyc test coverage
+.nyc_output
+
+# Grunt intermediate storage (https://gruntjs.com/creating-plugins#storing-task-files)
+.grunt
+
+# Bower dependency directory (https://bower.io/)
+bower_components
+
+# node-waf configuration
+.lock-wscript
+
+# Compiled binary addons (https://nodejs.org/api/addons.html)
+build/Release
+
+# Dependency directories
+node_modules/
+jspm_packages/
+
+# Snowpack dependency directory (https://snowpack.dev/)
+web_modules/
+
+# TypeScript cache
+*.tsbuildinfo
+
+# Optional npm cache directory
+.npm
+
+# Optional eslint cache
+.eslintcache
+
+# Optional stylelint cache
+.stylelintcache
+
+# Optional REPL history
+.node_repl_history
+
+# Output of 'npm pack'
+*.tgz
+
+# Yarn Integrity file
+.yarn-integrity
+
+# dotenv environment variable files
+.env
+.env.*
+!.env.example
+
+# parcel-bundler cache (https://parceljs.org/)
+.cache
+.parcel-cache
+
+# Next.js build output
+.next
+out
+
+# Nuxt.js build / generate output
+.nuxt
+dist
+
+# Gatsby files
+.cache/
+# Comment in the public line in if your project uses Gatsby and not Next.js
+# https://nextjs.org/blog/next-9-1#public-directory-support
+# public
+
+# vuepress build output
+.vuepress/dist
+
+# vuepress v2.x temp and cache directory
+.temp
+.cache
+
+# Sveltekit cache directory
+.svelte-kit/
+
+# vitepress build output
+**/.vitepress/dist
+
+# vitepress cache directory
+**/.vitepress/cache
+
+# Docusaurus cache and generated files
+.docusaurus
+
+# Serverless directories
+.serverless/
+
+# FuseBox cache
+.fusebox/
+
+# DynamoDB Local files
+.dynamodb/
+
+# Firebase cache directory
+.firebase/
+
+# TernJS port file
+.tern-port
+
+# Stores VSCode versions used for testing VSCode extensions
+.vscode-test
+
+# yarn v3
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/sdks
+!.yarn/versions
+
+# Vite logs files
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+
+# GenKit directory
+.genkit/
+.DS_Store
+</file>
+
+<file path="template.env">
+SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
+SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
+GEMINI_API_KEY=${GEMINI_API_KEY}
+GENKIT_PORT=3400
+GENKIT_SERVICE_URL=${GENKIT_SERVICE_URL}
+</file>
+
+<file path="package.json">
+{
+  "name": "ithelp-30days-slack-chatbot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently \"cd GenKit && bun run dev\" \"cd SlackBolt && bun run dev\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
+</file>
+
+</files>

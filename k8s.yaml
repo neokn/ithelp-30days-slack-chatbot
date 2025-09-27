@@ -1,0 +1,98 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: slack-chatbot
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chatbot-config
+  namespace: slack-chatbot
+data:
+  GENKIT_SERVICE_URL: "http://genkit-service:3400"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: chatbot-secrets
+  namespace: slack-chatbot
+type: Opaque
+data:
+  # Base64 encoded values - replace with your actual secrets
+  SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN}"
+  SLACK_APP_TOKEN: "${SLACK_APP_TOKEN}"
+  GEMINI_API_KEY: "${GEMINI_API_KEY}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: genkit-service
+  namespace: slack-chatbot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: genkit-service
+  template:
+    metadata:
+      labels:
+        app: genkit-service
+    spec:
+      containers:
+      - name: genkit-service
+        image: genkit-service:latest
+        ports:
+        - containerPort: 3400
+        env:
+        - name: GEMINI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: chatbot-secrets
+              key: GEMINI_API_KEY
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: genkit-service
+  namespace: slack-chatbot
+spec:
+  selector:
+    app: genkit-service
+  ports:
+  - port: 3400
+    targetPort: 3400
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slack-service
+  namespace: slack-chatbot
+spec:
+  replicas: 10
+  selector:
+    matchLabels:
+      app: slack-service
+  template:
+    metadata:
+      labels:
+        app: slack-service
+    spec:
+      containers:
+      - name: slack-service
+        image: slack-service:latest
+        env:
+        - name: SLACK_BOT_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: chatbot-secrets
+              key: SLACK_BOT_TOKEN
+        - name: SLACK_APP_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: chatbot-secrets
+              key: SLACK_APP_TOKEN
+        - name: GENKIT_SERVICE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: chatbot-config
+              key: GENKIT_SERVICE_URL
