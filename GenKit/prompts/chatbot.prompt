@@ -1,12 +1,9 @@
 ---
-model: googleai/gemini-2.5-flash-lite
+model: litellm/gemini-2.5-flash-lite
 config:
   temperature: 0.2
   topP: 0.95
   topK: 30
-  thinkingConfig:
-    thinkingBudget: -1
-    includeThoughts: true
 input:
   schema:
     botUserId: string

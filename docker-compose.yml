@@ -7,10 +7,15 @@ services:
     ports:
       - "3400:3400"
     environment:
+      - LITELLM_API_KEY=${LITELLM_API_KEY}
+      - LITELLM_API_URL=http://litellm:4000
       - SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - GENKIT_PORT=3400
     restart: unless-stopped
+    depends_on:
+      - playwright-mcp
+      - litellm
 
   slack-service:
     build:
@@ -32,3 +37,42 @@ services:
     entrypoint: ["node"]
     command: ["cli.js", "--headless", "--browser", "chromium", "--no-sandbox", "--port", "8931"]
     restart: unless-stopped
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    ports:
+      - "4000:4000" # Map the container port to the host, change the host port if necessary
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/postgres
+      - STORE_MODEL_IN_DB=True # allows adding models to proxy via UI
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
+      - LITELLM_SALT_KEY=${LITELLM_SALT_KEY}
+    depends_on:
+      - postgres  # Indicates that this service depends on the 'db' service, ensuring 'db' starts first
+    healthcheck:  # Defines the health check configuration for the container
+      test: [ "CMD-SHELL", "wget --no-verbose --tries=1 http://localhost:4000/health/liveliness || exit 1" ]  # Command to execute for health check
+      interval: 30s  # Perform health check every 30 seconds
+      timeout: 10s   # Health check command times out after 10 seconds
+      retries: 3     # Retry up to 3 times if health check fails
+      start_period: 40s  # Wait 40 seconds after container start before beginning health checks
+
+  postgres:
+    image: docker.io/postgres:18
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres # CHANGEME
+      POSTGRES_DB: postgres
+    ports:
+      - 127.0.0.1:5432:5432
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:
+    driver: local

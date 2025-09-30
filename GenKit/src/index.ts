@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { genkit, z } from 'genkit';
-import { googleAI } from '@genkit-ai/google-genai';
+import { liteLlm } from './plugin/litellm.js';
 import { startFlowServer } from '@genkit-ai/express';
 import { organizeMessages } from './genkit/flowHandler.js';
 import { createMcpHost } from '@genkit-ai/mcp';
@@ -10,9 +10,7 @@ import { join } from 'path';
 async function startGenkitFlow() {
   const ai = genkit({
     plugins: [
-      googleAI({
-        apiKey: process.env['GEMINI_API_KEY']!,
-      }),
+      liteLlm(),
     ],
   });
 
