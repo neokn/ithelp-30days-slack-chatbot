@@ -6,6 +6,12 @@ import { organizeMessages } from './genkit/flowHandler.js';
 import { createMcpHost } from '@genkit-ai/mcp';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { LangfuseSpanProcessor } from "@langfuse/otel";
+
+new NodeSDK({
+  spanProcessors: [new LangfuseSpanProcessor()],
+}).start();
 
 async function startGenkitFlow() {
   const ai = genkit({

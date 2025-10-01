@@ -17,6 +17,8 @@
     "@genkit-ai/express": "^1.20.0",
     "@genkit-ai/google-genai": "^1.20.0",
     "@genkit-ai/mcp": "^1.20.0",
+    "@langfuse/otel": "^4.2.0",
+    "@opentelemetry/sdk-node": "^0.205.0",
     "dotenv": "^17.2.2",
     "genkit": "^1.20.0"
   }
