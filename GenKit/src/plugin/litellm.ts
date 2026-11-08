@@ -1,8 +1,9 @@
 import { googleAI } from '@genkit-ai/google-genai';
-import { modelActionMetadata, z, type ActionMetadata, type ModelReference } from 'genkit';
+import { modelActionMetadata, z, type ActionMetadata, type ModelReference, type GenerateRequest } from 'genkit';
 import openAICompatible, { defineCompatOpenAIModel, compatOaiModelRef, ChatCompletionCommonConfigSchema } from '@genkit-ai/compat-oai';
 import { OpenAI } from 'openai';
 import type { GenkitPluginV2 } from 'genkit/plugin';
+import type { ChatCompletionCreateParams } from 'openai/resources/index.mjs';
 
 const LiteLlmConfigSchema = ChatCompletionCommonConfigSchema.extend({
     store: z.boolean().optional(),
@@ -20,7 +21,7 @@ export const liteLlm = (params?: {apiKey?: string, url?: string}): GenkitPluginV
         name: namespace,
         apiKey: params?.apiKey ?? process.env['LITELLM_API_KEY'],
         baseURL: params?.url ?? process.env['LITELLM_API_URL'],
-        resolver: (client: any, actionType: string, actionName: string) => (actionType === 'model')
+        resolver: (client: OpenAI, actionType: string, actionName: string) => (actionType === 'model')
             ? defineCompatOpenAIModel({
                 name: actionName,
                 client: client,

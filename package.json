@@ -6,6 +6,6 @@
     "dev": "concurrently \"cd GenKit && bun run dev\" \"cd SlackBolt && bun run dev\""
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "concurrently": "^9.2.1"
   }
 }

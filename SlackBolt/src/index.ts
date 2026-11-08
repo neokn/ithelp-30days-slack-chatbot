@@ -4,6 +4,8 @@ import { streamFlow } from 'genkit/beta/client';
 import { formatMessages } from './slack/messageHandler.js';
 import slackifyMarkdown from 'slackify-markdown';
 
+const thinkingEmojis = ['🤔', '🧠', '💭', '💡'];
+
 async function startSlackBolt() {
   const app = new slackBolt.App({
     token: process.env['SLACK_BOT_TOKEN']!,
@@ -15,8 +17,28 @@ async function startSlackBolt() {
     const { ts: reasoningMessageTs } = await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.thread_ts || event.ts,
+      blocks: [{type: 'context', elements: [{type: 'mrkdwn', text: `Thinking...`}]}],
       text: `Thinking...`,
     });
+
+    const getEmoji = () => {
+      return thinkingEmojis[Math.floor(Math.random() * thinkingEmojis.length)];
+    }
+  
+    let thinkingInterval: NodeJS.Timeout | null = null;
+  
+    thinkingInterval = setInterval((async () => {
+      try {
+        await client.chat.update({
+          channel: event.channel,
+          text: `Thinking...`,
+          blocks: [{type: 'context', elements: [{type: 'mrkdwn', text: `${getEmoji()} Thinking...`}]}],
+          ts: reasoningMessageTs!
+        });
+      } catch {
+        // ignore
+      }
+    }), 1000);
 
     try {
       const messages = await formatMessages(event, client);
@@ -34,9 +56,14 @@ async function startSlackBolt() {
       for await (const chunk of result.stream) {
         accumulatedReasoning += chunk;
         try {
+          if (thinkingInterval) {
+            clearInterval(thinkingInterval);
+            thinkingInterval = null;
+          }
           await client.chat.update({
             channel: event.channel,
             text: slackifyMarkdown(accumulatedReasoning),
+            blocks: [{type: 'context', elements: [{type: 'mrkdwn', text: slackifyMarkdown(accumulatedReasoning)}]}],
             ts: reasoningMessageTs!
           });
         } catch (reasoningError) {
@@ -48,69 +75,81 @@ async function startSlackBolt() {
       // Get final response
       const response = await result.output;
 
-      // Send final response with usage stats
-      await say({
-        text: response.text,
-        blocks: [
+      console.log("response: ", JSON.stringify(response, null, 2));
+
+      if (response.text.blocks) {
+        response.text.blocks = [{
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text: slackifyMarkdown(response.text.text)
+          }
+        }];
+      }
+
+      response.text.blocks.push(
+      {
+        "type": "divider"
+      });
+      response.text.blocks.push({
+        "type": "rich_text",
+        "elements": [
           {
-            "type": "section",
-            "text": {
-              "type": "mrkdwn",
-              "text": response.text
-            }
+            "type": "rich_text_section",
+            "elements": [
+              {
+                "type": "text",
+                "text": "usage:\n"
+              }
+            ]
           },
           {
-            "type": "divider"
-          },
-          {
-            "type": "rich_text",
+            "type": "rich_text_list",
+            "style": "bullet",
+            "indent": 0,
             "elements": [
               {
                 "type": "rich_text_section",
                 "elements": [
                   {
                     "type": "text",
-                    "text": "usage:\n"
+                    "text": "input tokens: " + (response.usage?.inputTokens || 0)
                   }
                 ]
               },
               {
-                "type": "rich_text_list",
-                "style": "bullet",
-                "indent": 0,
+                "type": "rich_text_section",
                 "elements": [
                   {
-                    "type": "rich_text_section",
-                    "elements": [
-                      {
-                        "type": "text",
-                        "text": "input tokens: " + (response.usage?.inputTokens || 0)
-                      }
-                    ]
-                  },
+                    "type": "text",
+                    "text": "thoughts tokens: " + (response.usage?.thoughtsTokens || 0)
+                  }
+                ]
+              },
+              {
+                "type": "rich_text_section",
+                "elements": [
                   {
-                    "type": "rich_text_section",
-                    "elements": [
-                      {
-                        "type": "text",
-                        "text": "thoughts tokens: " + (response.usage?.thoughtsTokens || 0)
-                      }
-                    ]
-                  },
-                  {
-                    "type": "rich_text_section",
-                    "elements": [
-                      {
-                        "type": "text",
-                        "text": "output tokens: " + (response.usage?.outputTokens || 0)
-                      }
-                    ]
+                    "type": "text",
+                    "text": "output tokens: " + (response.usage?.outputTokens || 0)
                   }
                 ]
               }
             ]
           }
-        ],
+        ]
+      });
+      response.text.blocks.push({
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": `<${process.env['LANGFUSE_URL']}/project/${process.env['LANGFUSE_PROJECT_ID']}/traces?peek=${response.traceId}|${response.traceId}>`
+        }
+      });
+
+      // Send final response with usage stats
+      await say({
+        ...response.text,
         thread_ts: event.thread_ts || event.ts
       });
     } catch (error) {

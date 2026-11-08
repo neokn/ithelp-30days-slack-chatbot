@@ -4,16 +4,16 @@ export function organizeMessages(
     const groups = messages.reduce((g, m) => {
         const lastGroup = g[g.length - 1];
         const role = m.user === process.env['SLACK_BOT_USER_ID'] ? 'model' : 'user';
-        m.text = role === 'user' ? `${m.user}@${m.ts}: ${m.text}` : m.text
+        const text = role === 'user' ? `${m.user}@${m.ts}: ${m.text}` : m.text
 
         if (lastGroup !== undefined && lastGroup.role === role) {
             lastGroup.content.push({
-                text: m.text
+                text: text
             });
         } else {
             g.push({
                 role: role,
-                content: [{ text: m.text }]
+                content: [{ text: text }]
             });
         }
         return g;

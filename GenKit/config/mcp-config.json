@@ -1,7 +1,10 @@
 {
     "mcpServers": {
         "playwright": {
-            "url": "http://playwright-mcp:8931/mcp"
+            "command": "npx",
+            "args": [
+                "@playwright/mcp@latest"
+            ]
         }
     }
 }

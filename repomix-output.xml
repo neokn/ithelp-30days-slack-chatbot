@@ -40,15 +40,25 @@ The content is organized as follows:
 </file_summary>
 
 <directory_structure>
+.claude/
+  settings.local.json
 GenKit/
   config/
     mcp-config.json
   prompts/
-    chatbot.prompt
+    partials/
+      _chatbot_define.prompt
+      _chatbot_response.prompt
+    talk_a_joke.prompt
   src/
     genkit/
       flowHandler.ts
+    plugin/
+      litellm.ts
+    tools/
+      kibana_tools.ts
     index.ts
+    types.ts
   Dockerfile
   package.json
   tsconfig.json
@@ -62,6 +72,7 @@ SlackBolt/
   tsconfig.json
 .gitignore
 docker-compose.yml
+k8s.yaml
 LICENSE
 package.json
 README.md
@@ -72,38 +83,27 @@ template.env
 <files>
 This section contains the contents of the repository's files.
 
-<file path="GenKit/config/mcp-config.json">
+<file path=".claude/settings.local.json">
 {
-    "mcpServers": {
-        "playwright": {
-            "url": "http://playwright-mcp:8931/mcp"
-        }
-    }
+  "permissions": {
+    "allow": [
+      "Bash(chmod:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
 }
 </file>
 
-<file path="GenKit/prompts/chatbot.prompt">
----
-model: googleai/gemini-2.5-flash-lite
-config:
-  temperature: 0.2
-  topP: 0.95
-  topK: 30
-  thinkingConfig:
-    thinkingBudget: -1
-    includeThoughts: true
-input:
-  schema:
-    botUserId: string
-    prompt(array): string
----
-{{role "system"}}
+<file path="GenKit/prompts/partials/_chatbot_define.prompt">
 ## Your Role and Identity
 - You are a helpful AI assistant operating as a Slack bot. 
 - Your Slack ID is {{botUserId}}.
 - You can help with questions, provide information, and assist with problem-solving within this Slack workspace.
 - The user who mentioned you is the one you must address in your reply.
+</file>
 
+<file path="GenKit/prompts/partials/_chatbot_response.prompt">
 ## Your Response Strategy
 - You will receive messages from users in a Slack channel. The format is `<USER_ID>@<TIMESTAMP>: <MESSAGE>`.
 - Identify who mentioned you `<@{{botUserId}}>` in the latest message and focus on answering that specific user's question
@@ -119,10 +119,394 @@ input:
 - You are not just executing commands; you are participating in conversations as a helpful team member
 - When you can't understand a message or request, politely ask for clarification
 
+## Output Format
+you must follow the output json Format, it is Slack MessageContent schema
+here is a minimal example:
+```json
+{
+  "text": "example",
+	"blocks": [
+		{
+			"type": "header",
+			"text": {
+				"type": "plain_text",
+				"text": "This is a header block"
+			}
+		},
+		{
+			"type": "section",
+			"text": {
+				"type": "mrkdwn",
+				"text": "This is a mrkdwn section block :ghost: *this is bold*, and ~this is crossed out~, and <https://google.com|this is a link>"
+			}
+		},
+		{
+			"type": "rich_text",
+			"elements": [
+				{
+					"type": "rich_text_list",
+					"style": "bullet",
+					"elements": [
+						{
+							"type": "rich_text_section",
+							"elements": [
+								{
+									"type": "emoji",
+									"name": "basketball"
+								},
+								{
+									"type": "text",
+									"text": "this is a list item"
+								},
+								{
+									"type": "link",
+									"url": "https://example.com/"
+								}
+							]
+						}
+					]
+				}
+			]
+		}
+	]
+}
+```
+</file>
+
+<file path="GenKit/prompts/talk_a_joke.prompt">
+---
+model: googleai/gemini-2.5-flash-lite
+config:
+  temperature: 0.2
+  topK: 30
+  thinkingConfig:
+    thinkingBudget: -1
+    includeThoughts: true
+input:
+  schema: SlackBotPromptInputSchema
+output:
+  schema: SlackMessageContentsSchema
+---
+{{role "system"}}
+{{>chatbot_define botUserId=botUserId}}
+
+{{>chatbot_response botUserId=botUserId}}
+
 {{role "user"}}
 {{#each prompt}}
 {{this}}
 {{/each}}
+</file>
+
+<file path="GenKit/src/tools/kibana_tools.ts">
+// ====================================
+// 🔍 Kibana URL to Elasticsearch Query DSL Tools for GenKit
+// ====================================
+
+import { z } from 'genkit';
+import type { Genkit } from 'genkit';
+import * as rison from 'rison-node';
+import { buildEsQuery, type Filter, type Query } from '@vartoso/kql-to-dsl';
+
+/**
+ * Kibana URL 轉換為 Elasticsearch Query DSL 的工具
+ */
+export const createKibanaUrlToElasticQueryDslTool = (ai: Genkit) => {
+  return ai.dynamicTool(
+    {
+      name: 'kibana_url_to_elastic_query_dsl',
+      description: 'Convert Kibana URL to Elasticsearch Query DSL. Parses Kibana discover URL and extracts query parameters, filters, and time range to generate corresponding Elasticsearch query.',
+      inputSchema: z.object({
+        kibanaUrl: z.string().describe('The Kibana discover URL containing query parameters, filters, and time range in rison format')
+      }),
+      outputSchema: z.object({
+        queryDsl: z.record(z.unknown()).describe('The generated Elasticsearch Query DSL object'),
+        extractedParams: z.object({
+          timeRange: z.object({
+            from: z.string().describe('Start time from the URL'),
+            to: z.string().describe('End time from the URL')
+          }).optional(),
+          query: z.record(z.unknown()).describe('The extracted query object').optional(),
+          filters: z.array(z.record(z.unknown())).describe('The extracted filters array').optional()
+        }).describe('Extracted parameters from the Kibana URL for debugging'),
+        original: z.string().describe('The original Kibana URL (path + hash)')
+      })
+    },
+    async ({ kibanaUrl }) => {
+      try {
+        // 1. 解析 URL
+        const parsed = new URL(kibanaUrl);
+        
+        // 驗證 URL 是否包含 hash
+        if (!parsed.hash) {
+          throw new Error('Invalid Kibana URL: No hash fragment found. Expected Kibana discover URL format.');
+        }
+        
+        const hash = parsed.hash.substring(2); // 移除 '#/'
+        const params = new URLSearchParams(hash);
+        
+        // 驗證必要參數是否存在
+        const _gParam = params.get('_g');
+        const _aParam = params.get('_a');
+        
+        if (!_gParam) {
+          throw new Error('Invalid Kibana URL: Missing _g parameter (global state)');
+        }
+        
+        if (!_aParam) {
+          throw new Error('Invalid Kibana URL: Missing _a parameter (app state)');
+        }
+        
+        // 2. 解碼 rison 參數
+        let _g: any;
+        let _a: { query: Query; filters: Filter[] };
+        
+        try {
+          _g = rison.decode(decodeURIComponent(_gParam));
+        } catch (error) {
+          throw new Error(`Failed to decode _g parameter: ${error instanceof Error ? error.message : 'Invalid rison format'}`);
+        }
+        
+        try {
+          _a = rison.decode(decodeURIComponent(_aParam)) as {
+            query: Query;
+            filters: Filter[];
+          };
+        } catch (error) {
+          throw new Error(`Failed to decode _a parameter: ${error instanceof Error ? error.message : 'Invalid rison format'}`);
+        }
+        
+        // 3. 建立時間範圍 filter
+        const getTimeFilter = (g: any, timeFieldName: string): Filter => {
+          if (!g.time || !g.time.from || !g.time.to) {
+            throw new Error('Invalid time range in _g parameter');
+          }
+          
+          return {
+            meta: {
+              type: "range",
+              key: timeFieldName,
+              params: {
+                gte: g.time.from,
+                lte: g.time.to,
+                format: "strict_date_optional_time"
+              },
+            },
+            query: {
+              range: {
+                [timeFieldName]: {
+                  gte: g.time.from,
+                  lte: g.time.to,
+                  format: "strict_date_optional_time"
+                }
+              }
+            }
+          };
+        };
+        
+        // 4. 確保 filters 陣列存在
+        if (!_a.filters) {
+          _a.filters = [];
+        }
+        
+        // 5. 添加時間 filter
+        _a.filters.push(getTimeFilter(_g, "@timestamp"));
+        
+        // 6. 建立 Elasticsearch Query DSL
+        const queryDsl = buildEsQuery(undefined, _a.query, _a.filters, undefined);
+        
+        // 7. 準備回傳資料
+        const extractedParams = {
+          timeRange: _g.time ? {
+            from: _g.time.from,
+            to: _g.time.to
+          } : undefined,
+          query: _a.query,
+          filters: _a.filters
+        };
+        
+        return {
+          queryDsl: {
+            query: queryDsl, 
+            size: 100,
+            sort: [
+              {
+                "@timestamp": {
+                  order: "asc"
+                }
+              }
+            ]
+          },
+          extractedParams,
+          original: parsed.pathname + parsed.hash
+        };
+        
+      } catch (error) {
+        throw new Error(`Failed to convert Kibana URL to Elasticsearch Query DSL: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      }
+    }
+  );
+};
+</file>
+
+<file path="GenKit/src/types.ts">
+import { z } from 'genkit';
+
+const PlainTextElementSchema = z.object({
+  type: z.literal('plain_text'),
+  /// The text for the block. Minimum length 1 and maximum length 3000 characters.
+  text: z.string().min(1).max(3000).describe('Text content (1-3000 chars).'),
+  /// Indicates whether emojis in a text field should be escaped into the colon emoji format.
+  emoji: z.boolean().optional().describe('If true, emit emojis as :shortcodes:.'),
+}).describe('Defines an object containing some text.');
+
+/// Displays a larger-sized text block. A `header` is a plain-text block that displays in a larger, bold font. Use it to delineate between different groups of content in your app's surfaces.
+const HeaderBlockSchema = z.object({
+  type: z.literal('header'),
+  /// Plain text content, limited to 150 characters.
+  text: PlainTextElementSchema,
+}).describe('header for prominent sections.');
+
+/// Markdown element definition used in Slack block kit.
+const MrkdwnElementSchema = z.object({
+  type: z.literal('mrkdwn'),
+  /// This field accepts any of the standard text formatting markup. The minimum length is 1 and maximum length is 3000 characters.
+  text: z.string().min(1).max(3000).describe('Markdown content (1-3000 chars).'),
+  /// When set to `false` (as is default) URLs will be auto-converted into links, conversation names will be link-ified, and certain mentions will be automatically parsed. Using a value of `true` will skip any preprocessing of this nature, although you can still include manual parsing strings
+  verbatim: z.boolean().optional().describe('Disable Slack auto-formatting.'),
+}).describe('Slack mrkdwn text is not normal markdown, it supports *bold*, _italic_, ~strike~, `code`, >quotes, <https://…|label> links, and entity mentions like <@U123>/<#C123> etc.');
+
+const TextObjectSchema = z.union([
+  PlainTextElementSchema,
+  MrkdwnElementSchema,
+]);
+
+/// Displays text, possibly alongside block elements. A section can be used as a simple text block, in combination with text fields, or side-by-side with certain interactive elements.
+const SectionBlockSchema = z.object({
+  type: z.literal('section'),
+  /// The text for the block, in the form of a TextObject. Minimum length for the `text` in this field is 1 and maximum length is 3000 characters.
+  text: TextObjectSchema.optional().describe('Section body text (1-3000 chars).'),
+  /// When true, renders the section text expanded by default.
+  expand: z.boolean().optional().describe('Set true to prevent Slack from collapsing lengthy content.'),
+}).describe('Slack section block mixing text and elements.');
+
+
+/// A limited style object for styling rich text `text` elements.
+const RichTextStyleableSchema = z.object({
+  style: z.object({
+    /// When `true`, boldens the text in this element. Defaults to `false`.
+    bold: z.boolean().optional().describe('Request bold styling in Slack rich_text output.'),
+    /// When `true`, the text is preformatted in an inline code style. Defaults to `false.`
+    code: z.boolean().optional().describe('Render this span with inline code styling.'),
+    /// When `true`, italicizes the text in this element. Defaults to `false`.
+    italic: z.boolean().optional().describe('Request italic styling in Slack rich_text output.'),
+    /// When `true`, strikes through the text in this element. Defaults to `false`.
+    strike: z.boolean().optional().describe('Render this span with strikethrough styling.'),
+  }).optional(),
+}).describe('Rich text style toggles; enable only one flag per span.');
+
+/// For use in setting border style details on certain Rich Text elements.
+const RichTextBorderableSchema = z.object({
+  /// Whether to render a quote-block-like border on the inline side of the list. `0` renders no border while `1` renders a border.
+  border: z.union([z.literal(0), z.literal(1)]).optional().describe('0 keeps default margin, 1 adds Slack quote-style border.'),
+}).describe('Optional border styling metadata for rich_text lists.');
+
+/// A hex color element for use in a rich text message.
+const RichTextColorSchema = RichTextStyleableSchema.extend({
+  type: z.literal('color'),
+  /// Hex value for the color.
+  value: z.string().describe('Six-digit hex color used to tint following elements.'),
+}).describe('Payload for the rich_text `color` element.');
+
+/// An emoji element for use in a rich text message.
+const RichTextEmojiSchema = RichTextStyleableSchema.extend({
+  type: z.literal('emoji'),
+  /// Name of emoji, without colons or skin tones, e.g. `wave`
+  name: z.string().describe('Slack emoji short name (no colons).'),
+  /// Lowercase hexadecimal Unicode representation of a standard emoji (not for use with custom emoji).
+  unicode: z.string().optional().describe('Lowercase hexadecimal Unicode for built-in emoji variants.'),
+}).describe('Payload for the rich_text `emoji` element.');
+
+/// A link element for use in a rich text message.
+const RichTextLinkSchema = RichTextStyleableSchema.extend({
+  type: z.literal('link'),
+  /// The text to link.
+  text: z.string().optional().describe('Optional label Slack shows instead of the raw URL.'),
+  /// URL to link to.
+  url: z.string().describe('Destination opened when the user clicks the link.'),
+}).describe('Payload for the rich_text `link` element.');
+
+/// A generic text element for use in a rich text message.
+const RichTextTextSchema = RichTextStyleableSchema.extend({
+  type: z.literal('text'),
+  /// The text to render.
+  text: z.string().describe('Plain-text span shown inside the rich_text block.'),
+}).describe('Payload for the rich_text `text` element.');
+
+/// A user mention element for use in a rich text message.
+const RichTextUserMentionSchema = RichTextStyleableSchema.extend({
+  type: z.literal('user'),
+  /// The encoded user ID, e.g. U1234ABCD.
+  user_id: z.string().describe('Slack user ID to mention in-line.'),
+}).describe('Payload for the rich_text `user` mention element.');
+
+const RichTextElementSchema = z.union([
+  RichTextColorSchema,
+  RichTextEmojiSchema,
+  RichTextLinkSchema,
+  RichTextTextSchema,
+  RichTextUserMentionSchema,
+]);
+
+const RichTextSectionSchema = z.object({
+  type: z.literal('rich_text_section'),
+  elements: z.array(RichTextElementSchema),
+});
+
+/// A list block within a rich text field.
+const RichTextListSchema = RichTextBorderableSchema.extend({
+  type: z.literal('rich_text_list'),
+  elements: z.array(RichTextSectionSchema),
+  /// The type of list. Can be either `bullet` (the list points are all rendered the same way) or `ordered` (the list points increase numerically from 1).
+  style: z.union([z.literal('bullet'), z.literal('ordered')]).describe('Choose bullet points or numbered ordering.'),
+  /// The style of the list points. Can be a number from `0` (default) to `8`. Yields a different character or characters rendered as the list points. Also affected by the `style` property.
+  indent: z.number().int().min(0).max(8).optional().describe('Indent preset Slack uses to vary glyph shapes (0-8).'),
+}).describe('Slack rich text list block.');
+
+/// Displays formatted, structured representation of text. It is also the output of the Slack client's WYSIWYG message composer, so all messages sent by end-users will have this format. Use this block to include user-defined formatted text in your Block Kit payload. While it is possible to format text with `mrkdwn`, `rich_text` is strongly preferred and allows greater flexibility.
+const RichTextBlockSchema = z.object({
+  type: z.literal('rich_text'),
+  elements: z.array(RichTextListSchema),
+}).describe('rich_text block emitted by Slack’s WYSIWYG composer.');
+
+const KnownBlockSchema = z.union([
+  HeaderBlockSchema,
+  RichTextBlockSchema,
+  SectionBlockSchema,
+]);
+
+/// Slack message with Block Kit formatting.
+export const MessageContentsSchema = z.object({
+  /// Text of the message. If used in conjunction with `blocks`, `text` will be used as fallback text for notifications only.
+  text: z.string().describe('Fallback text Slack surfaces in push/email notifications.'),
+  /// An array of structured Blocks.
+  blocks: z.array(KnownBlockSchema).min(1).max(50).optional().describe('Structured Block Kit payload (up to 50 blocks).'),
+}).describe('Slack chat.postMessage payload combining text and blocks.');
+
+export type MessageContentsType = z.infer<typeof MessageContentsSchema>;
+</file>
+
+<file path="GenKit/config/mcp-config.json">
+{
+    "mcpServers": {
+        "playwright": {
+            "command": "npx",
+            "args": [
+                "@playwright/mcp@latest"
+            ]
+        }
+    }
+}
 </file>
 
 <file path="GenKit/src/genkit/flowHandler.ts">
@@ -132,16 +516,16 @@ export function organizeMessages(
     const groups = messages.reduce((g, m) => {
         const lastGroup = g[g.length - 1];
         const role = m.user === process.env['SLACK_BOT_USER_ID'] ? 'model' : 'user';
-        m.text = role === 'user' ? `${m.user}@${m.ts}: ${m.text}` : m.text
+        const text = role === 'user' ? `${m.user}@${m.ts}: ${m.text}` : m.text
 
         if (lastGroup !== undefined && lastGroup.role === role) {
             lastGroup.content.push({
-                text: m.text
+                text: text
             });
         } else {
             g.push({
                 role: role,
-                content: [{ text: m.text }]
+                content: [{ text: text }]
             });
         }
         return g;
@@ -154,98 +538,41 @@ export function organizeMessages(
 }
 </file>
 
-<file path="GenKit/src/index.ts">
-import 'dotenv/config';
-import { genkit, z } from 'genkit';
+<file path="GenKit/src/plugin/litellm.ts">
 import { googleAI } from '@genkit-ai/google-genai';
-import { startFlowServer } from '@genkit-ai/express';
-import { organizeMessages } from './genkit/flowHandler.js';
-import { createMcpHost } from '@genkit-ai/mcp';
-import { readFileSync } from 'fs';
-import { join } from 'path';
+import { modelActionMetadata, z, type ActionMetadata, type ModelReference, type GenerateRequest } from 'genkit';
+import openAICompatible, { defineCompatOpenAIModel, compatOaiModelRef, ChatCompletionCommonConfigSchema } from '@genkit-ai/compat-oai';
+import { OpenAI } from 'openai';
+import type { GenkitPluginV2 } from 'genkit/plugin';
+import type { ChatCompletionCreateParams } from 'openai/resources/index.mjs';
 
-async function startGenkitFlow() {
-  const ai = genkit({
-    plugins: [
-      googleAI({
-        apiKey: process.env['GEMINI_API_KEY']!,
-      }),
-    ],
-  });
+const LiteLlmConfigSchema = ChatCompletionCommonConfigSchema.extend({
+    store: z.boolean().optional(),
+});
 
-  const host = createMcpHost(JSON.parse(readFileSync(join(process.cwd(), 'config/mcp-config.json'), 'utf-8')));
+const geminiModelRef = (name: string, namespace: string): ModelReference<typeof LiteLlmConfigSchema> => compatOaiModelRef({
+    ...googleAI.model(name),
+    namespace: namespace,
+    configSchema: LiteLlmConfigSchema,
+});
 
-  const chatFlow = ai.defineFlow({
-      name: 'chatFlow',
-      inputSchema: z.object({
-        messages: z.array(z.object({
-          text: z.string(),
-          user: z.string(),
-          ts: z.string(),
-        })),
-      }),
-    },
-    async ({ messages }, { sendChunk }) => {
-      const { newMessages, history } = organizeMessages(messages);
-      const tools = await host.getActiveTools(ai);
-      const resources = await host.getActiveResources(ai);
-      let inputTokens = 0;
-      let thoughtsTokens = 0;
-      let outputTokens = 0;
-      const { stream, response } = ai.prompt('chatbot').stream({
-        botUserId: process.env['SLACK_BOT_USER_ID']!,
-        prompt: newMessages,
-      }, {
-        messages: history,
-        tools,
-        resources,
-        toolChoice: 'auto',
-        use: [
-          async (req, next) => {
-            try {
-              const result = await next(req);
-              inputTokens += result.usage?.inputTokens ?? 0;
-              thoughtsTokens += result.usage?.thoughtsTokens ?? 0;
-              outputTokens += result.usage?.outputTokens ?? 0;
-              return result;
-            } catch (error) {
-              return { message: { content: [{ text: `error: ${error}` }], role: 'model' } };
-            }
-          }
-        ],
-      });
-
-      for await (const chunk of stream) {
-        for (const content of chunk.content) {
-          if (content.reasoning) {
-            sendChunk(chunk.reasoning);
-          }
-        }
-      }
-
-      const result = await response;
-
-      return {
-        text: result.text,
-        usage: {
-          inputTokens,
-          thoughtsTokens,
-          outputTokens,
-        },
-      };
-    }
-  );
-
-  const port = process.env['GENKIT_PORT'] || 3400;
-  startFlowServer({
-    flows: [chatFlow],
-    port: Number(port),
-  });
-
-  console.log(`GenKit Flow Server started on port ${port}`);
-}
-
-await startGenkitFlow().catch(console.error);
+export const liteLlm = (params?: {apiKey?: string, url?: string}): GenkitPluginV2 => {
+    const namespace = 'litellm'
+    return openAICompatible({
+        name: namespace,
+        apiKey: params?.apiKey ?? process.env['LITELLM_API_KEY'],
+        baseURL: params?.url ?? process.env['LITELLM_API_URL'],
+        resolver: (client: OpenAI, actionType: string, actionName: string) => (actionType === 'model')
+            ? defineCompatOpenAIModel({
+                name: actionName,
+                client: client,
+                modelRef: geminiModelRef(actionName, namespace),
+            })
+            : undefined,
+        listActions: async (client: OpenAI): Promise<ActionMetadata[]> => await client.models.list()
+            .then(res => res.data.map(m => modelActionMetadata(geminiModelRef(m.id, namespace)))),
+    });
+};
 </file>
 
 <file path="GenKit/Dockerfile">
@@ -272,31 +599,6 @@ COPY --from=build /app/prompts /app/prompts
 EXPOSE 3400
 
 CMD ["./dist/genkit-service"]
-</file>
-
-<file path="GenKit/package.json">
-{
-  "name": "ithelp-genkit-service",
-  "main": "dist/index.js",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "dev": "genkit start -- bun run --env-file=../.env --watch src/index.ts",
-    "build": "bun build --compile --production --target=bun --outfile=dist/genkit-service ./src/index.ts",
-    "start": "./dist/genkit-service"
-  },
-  "devDependencies": {
-    "@types/node": "^22.18.6",
-    "genkit-cli": "^1.20.0"
-  },
-  "dependencies": {
-    "@genkit-ai/express": "^1.20.0",
-    "@genkit-ai/google-genai": "^1.20.0",
-    "@genkit-ai/mcp": "^1.20.0",
-    "dotenv": "^17.2.2",
-    "genkit": "^1.20.0"
-  }
-}
 </file>
 
 <file path="GenKit/tsconfig.json">
@@ -374,34 +676,11 @@ export async function formatMessages(event: AppMentionEvent, client: WebClient):
 <file path="SlackBolt/src/index.ts">
 import 'dotenv/config';
 import slackBolt from '@slack/bolt';
+import { streamFlow } from 'genkit/beta/client';
 import { formatMessages } from './slack/messageHandler.js';
 import slackifyMarkdown from 'slackify-markdown';
 
-async function callGenkitService(messages: any[]) {
-  const genkitUrl = process.env['GENKIT_SERVICE_URL'] || 'http://127.0.0.1:3400';
-
-  try {
-    const response = await fetch(`${genkitUrl}/chatFlow`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        data: { messages }
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`GenKit service responded with status: ${response.status}`);
-    }
-
-    const result = await response.json() as { result: any };
-    return result.result;
-  } catch (error) {
-    console.error('Error calling GenKit service:', error);
-    throw error;
-  }
-}
+const thinkingEmojis = ['🤔', '🧠', '💭', '💡'];
 
 async function startSlackBolt() {
   const app = new slackBolt.App({
@@ -414,85 +693,139 @@ async function startSlackBolt() {
     const { ts: reasoningMessageTs } = await client.chat.postMessage({
       channel: event.channel,
       thread_ts: event.thread_ts || event.ts,
+      blocks: [{type: 'context', elements: [{type: 'mrkdwn', text: `Thinking...`}]}],
       text: `Thinking...`,
     });
 
+    const getEmoji = () => {
+      return thinkingEmojis[Math.floor(Math.random() * thinkingEmojis.length)];
+    }
+  
+    let thinkingInterval: NodeJS.Timeout | null = null;
+  
+    thinkingInterval = setInterval((async () => {
+      try {
+        await client.chat.update({
+          channel: event.channel,
+          text: `Thinking...`,
+          blocks: [{type: 'context', elements: [{type: 'mrkdwn', text: `${getEmoji()} Thinking...`}]}],
+          ts: reasoningMessageTs!
+        });
+      } catch {
+        // ignore
+      }
+    }), 1000);
+
     try {
       const messages = await formatMessages(event, client);
+      const genkitUrl = process.env['GENKIT_SERVICE_URL'] || 'http://127.0.0.1:3400';
 
-      // Call GenKit service
-      const response = await callGenkitService(messages);
-
-      // Update thinking message with final response
-      await client.chat.update({
-        channel: event.channel,
-        text: slackifyMarkdown(response.text),
-        ts: reasoningMessageTs!
+      // Stream GenKit service response
+      const result = streamFlow({
+        url: `${genkitUrl}/chatFlow`,
+        input: { messages }
       });
 
-      // Send final response with usage stats
-      await say({
-        text: response.text,
-        blocks: [
+      let accumulatedReasoning = '';
+
+      // Process streaming reasoning chunks
+      for await (const chunk of result.stream) {
+        accumulatedReasoning += chunk;
+        try {
+          if (thinkingInterval) {
+            clearInterval(thinkingInterval);
+            thinkingInterval = null;
+          }
+          await client.chat.update({
+            channel: event.channel,
+            text: slackifyMarkdown(accumulatedReasoning),
+            blocks: [{type: 'context', elements: [{type: 'mrkdwn', text: slackifyMarkdown(accumulatedReasoning)}]}],
+            ts: reasoningMessageTs!
+          });
+        } catch (reasoningError) {
+          console.log("accumulatedReasoning: ", accumulatedReasoning);
+          console.error('Error sending/updating reasoning to Slack:', reasoningError);
+        }
+      }
+
+      // Get final response
+      const response = await result.output;
+
+      console.log("response: ", JSON.stringify(response, null, 2));
+
+      if (response.text.blocks) {
+        response.text.blocks = [{
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text: slackifyMarkdown(response.text.text)
+          }
+        }];
+      }
+
+      response.text.blocks.push(
+      {
+        "type": "divider"
+      });
+      response.text.blocks.push({
+        "type": "rich_text",
+        "elements": [
           {
-            "type": "section",
-            "text": {
-              "type": "mrkdwn",
-              "text": response.text
-            }
+            "type": "rich_text_section",
+            "elements": [
+              {
+                "type": "text",
+                "text": "usage:\n"
+              }
+            ]
           },
           {
-            "type": "divider"
-          },
-          {
-            "type": "rich_text",
+            "type": "rich_text_list",
+            "style": "bullet",
+            "indent": 0,
             "elements": [
               {
                 "type": "rich_text_section",
                 "elements": [
                   {
                     "type": "text",
-                    "text": "usage:\n"
+                    "text": "input tokens: " + (response.usage?.inputTokens || 0)
                   }
                 ]
               },
               {
-                "type": "rich_text_list",
-                "style": "bullet",
-                "indent": 0,
+                "type": "rich_text_section",
                 "elements": [
                   {
-                    "type": "rich_text_section",
-                    "elements": [
-                      {
-                        "type": "text",
-                        "text": "input tokens: " + (response.usage?.inputTokens || 0)
-                      }
-                    ]
-                  },
+                    "type": "text",
+                    "text": "thoughts tokens: " + (response.usage?.thoughtsTokens || 0)
+                  }
+                ]
+              },
+              {
+                "type": "rich_text_section",
+                "elements": [
                   {
-                    "type": "rich_text_section",
-                    "elements": [
-                      {
-                        "type": "text",
-                        "text": "thoughts tokens: " + (response.usage?.thoughtsTokens || 0)
-                      }
-                    ]
-                  },
-                  {
-                    "type": "rich_text_section",
-                    "elements": [
-                      {
-                        "type": "text",
-                        "text": "output tokens: " + (response.usage?.outputTokens || 0)
-                      }
-                    ]
+                    "type": "text",
+                    "text": "output tokens: " + (response.usage?.outputTokens || 0)
                   }
                 ]
               }
             ]
           }
-        ],
+        ]
+      });
+      response.text.blocks.push({
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": `<${process.env['LANGFUSE_URL']}/project/${process.env['LANGFUSE_PROJECT_ID']}/traces?peek=${response.traceId}|${response.traceId}>`
+        }
+      });
+
+      // Send final response with usage stats
+      await say({
+        ...response.text,
         thread_ts: event.thread_ts || event.ts
       });
     } catch (error) {
@@ -554,6 +887,7 @@ CMD ["./dist/slack-service"]
     "@slack/bolt": "^4.4.0",
     "@slack/web-api": "^7.10.0",
     "dotenv": "^17.2.2",
+    "genkit": "^1.20.0",
     "slackify-markdown": "^4.5.0"
   }
 }
@@ -604,41 +938,105 @@ CMD ["./dist/slack-service"]
 }
 </file>
 
-<file path="docker-compose.yml">
-services:
-  genkit-service:
-    build:
-      context: ./GenKit
-      dockerfile: Dockerfile
-    container_name: genkit-service
-    ports:
-      - "3400:3400"
-    environment:
-      - SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
-      - GENKIT_PORT=3400
-    restart: unless-stopped
-
-  slack-service:
-    build:
-      context: ./SlackBolt
-      dockerfile: Dockerfile
-    container_name: slack-service
-    environment:
-      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
-      - SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
-      - GENKIT_SERVICE_URL=http://genkit-service:3400
-    depends_on:
-      - genkit-service
-    restart: unless-stopped
-
-  playwright-mcp:
-    image: mcr.microsoft.com/playwright/mcp
-    ports:
-      - "8931:8931"
-    entrypoint: ["node"]
-    command: ["cli.js", "--headless", "--browser", "chromium", "--no-sandbox", "--port", "8931"]
-    restart: unless-stopped
+<file path="k8s.yaml">
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: slack-chatbot
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chatbot-config
+  namespace: slack-chatbot
+data:
+  GENKIT_SERVICE_URL: "http://genkit-service:3400"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: chatbot-secrets
+  namespace: slack-chatbot
+type: Opaque
+data:
+  # Base64 encoded values - replace with your actual secrets
+  SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN}"
+  SLACK_APP_TOKEN: "${SLACK_APP_TOKEN}"
+  GEMINI_API_KEY: "${GEMINI_API_KEY}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: genkit-service
+  namespace: slack-chatbot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: genkit-service
+  template:
+    metadata:
+      labels:
+        app: genkit-service
+    spec:
+      containers:
+      - name: genkit-service
+        image: genkit-service:latest
+        ports:
+        - containerPort: 3400
+        env:
+        - name: GEMINI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: chatbot-secrets
+              key: GEMINI_API_KEY
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: genkit-service
+  namespace: slack-chatbot
+spec:
+  selector:
+    app: genkit-service
+  ports:
+  - port: 3400
+    targetPort: 3400
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slack-service
+  namespace: slack-chatbot
+spec:
+  replicas: 10
+  selector:
+    matchLabels:
+      app: slack-service
+  template:
+    metadata:
+      labels:
+        app: slack-service
+    spec:
+      containers:
+      - name: slack-service
+        image: slack-service:latest
+        env:
+        - name: SLACK_BOT_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: chatbot-secrets
+              key: SLACK_BOT_TOKEN
+        - name: SLACK_APP_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: chatbot-secrets
+              key: SLACK_APP_TOKEN
+        - name: GENKIT_SERVICE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: chatbot-config
+              key: GENKIT_SERVICE_URL
 </file>
 
 <file path="LICENSE">
@@ -663,97 +1061,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-</file>
-
-<file path="README.md">
-# Slack Intelligent Bot
-
-An intelligent chatbot that combines Firebase Genkit and Slack Bolt to provide AI-powered conversational experiences in Slack channels.
-
-## Project Overview
-
-This project integrates:
-
-- **Firebase Genkit** - For AI flow management and generative AI capabilities
-- **Slack Bolt** - For Slack application development
-- **Node** - As runtime environment
-
-## Tech Stack
-
-- **Runtime**: Node
-- **Language**: TypeScript
-- **AI Framework**: Firebase Genkit
-- **Slack SDK**: Slack Bolt
-- **License**: MIT
-
-## Getting Started
-
-### Prerequisites
-
-- Node.js v22+
-- [Bun](https://bun.com)
-
-### Installation
-
-1. Install dependencies
-
-    ```bash
-    bun install
-    ```
-
-2. Set up environment variables
-
-    ```bash
-    cp template.env .env
-    # Edit .env with your actual tokens and API keys
-    ```
-
-Get Slack Related tokens from [Slack API App](https://api.slack.com/apps)
-
-- SLACK_BOT_TOKEN - Your Slack bot token (starts with `xoxb-`)
-- SLACK_APP_TOKEN - Your Slack app token (starts with `xapp-`)
-
-Get Gemini API Key from [Google AI Studio](https://aistudio.google.com/)
-
-- GEMINI_API_KEY
-
-### Running the Application
-
-#### Quick Start (Recommended)
-
-```bash
-bun run dev
-```
-
-## Configuration
-
-### Environment Variables
-
-Copy the template and fill in your credentials:
-
-```bash
-cp template.env .env
-```
-
-Required environment variables:
-
-- `SLACK_BOT_TOKEN` - Your Slack bot token (starts with `xoxb-`)
-- `SLACK_APP_TOKEN` - Your Slack app token (starts with `xapp-`) for Socket Mode
-- `GEMINI_API_KEY` - Your Google Gemini API key
-
-### Slack App Setup
-
-Using App Manifest
-
-The [`slack_app_manifest.json`](./slack_app_manifest.json) file contains all the basic necessary configuration for your Slack app
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Author
-
-Neo Kusanagi - Copyright (c) 2025
 </file>
 
 <file path="slack_app_manifest.json">
@@ -939,13 +1246,596 @@ vite.config.ts.timestamp-*
 .DS_Store
 </file>
 
-<file path="template.env">
-SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
-SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
-SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
-GEMINI_API_KEY=${GEMINI_API_KEY}
-GENKIT_PORT=3400
-GENKIT_SERVICE_URL=${GENKIT_SERVICE_URL}
+<file path="README.md">
+# Slack Intelligent Bot
+
+An intelligent chatbot that combines Firebase Genkit and Slack Bolt to provide AI-powered conversational experiences in Slack channels. The project is architected as a microservices solution with separate GenKit and Slack Bolt services.
+
+## Project Overview
+
+This project integrates:
+
+- **Firebase Genkit Service** - For AI flow management and generative AI capabilities
+- **Slack Bolt Service** - For Slack application development and message handling
+- **Playwright MCP** - For browser automation capabilities
+- **Docker** - For containerized deployment
+- **Bun** - As runtime environment
+
+## Architecture
+
+The project is structured as a monorepo with microservices:
+
+```
+├── GenKit/          # GenKit AI service
+├── SlackBolt/       # Slack Bolt service
+├── docker-compose.yml
+└── .env            # Shared environment variables
+```
+
+### Services
+
+- **genkit-service**: Handles AI processing and flow management (Port 3400)
+- **slack-service**: Manages Slack interactions and message routing
+- **playwright-mcp**: Provides browser automation capabilities (Port 8931)
+
+## Tech Stack
+
+- **Runtime**: Bun
+- **Language**: TypeScript
+- **AI Framework**: Firebase Genkit
+- **Slack SDK**: Slack Bolt
+- **Containerization**: Docker & Docker Compose
+- **License**: MIT
+
+## Getting Started
+
+### Prerequisites
+
+- [Bun](https://bun.com) runtime
+- [Docker](https://docker.com) and Docker Compose
+
+### Installation
+
+1. Clone and navigate to the project directory
+
+2. Set up environment variables
+
+    ```bash
+    cp template.env .env
+    # Edit .env with your actual tokens and API keys
+    ```
+
+3. Install dependencies for each service
+
+    ```bash
+    # Install GenKit service dependencies
+    cd GenKit && bun install && cd ..
+
+    # Install Slack service dependencies
+    cd SlackBolt && bun install && cd ..
+
+    # Install root dependencies
+    bun install
+    ```
+
+### Configuration
+
+#### Environment Variables
+
+Required environment variables in `.env`:
+
+- `SLACK_BOT_TOKEN` - Your Slack bot token (starts with `xoxb-`)
+- `SLACK_APP_TOKEN` - Your Slack app token (starts with `xapp-`) for Socket Mode
+- `SLACK_BOT_USER_ID` - Your Slack bot user ID
+- `GEMINI_API_KEY` - Your Google Gemini API key
+- `GENKIT_SERVICE_URL` - URL for GenKit service (default: http://genkit-service:3400)
+
+#### Get Credentials
+
+**Slack Tokens** from [Slack API App](https://api.slack.com/apps):
+- SLACK_BOT_TOKEN
+- SLACK_APP_TOKEN
+- SLACK_BOT_USER_ID
+
+**Gemini API Key** from [Google AI Studio](https://aistudio.google.com/):
+- GEMINI_API_KEY
+
+### Running the Application
+
+#### Docker Compose (Recommended)
+
+```bash
+# Start all services
+docker compose up -d
+
+# View logs
+docker compose logs -f
+
+# Stop services
+docker compose down
+```
+
+#### Development Mode
+
+```bash
+# Run all services in development mode
+bun run dev
+
+# Or run individual services:
+cd GenKit && bun run dev    # GenKit service
+cd SlackBolt && bun run dev # Slack service
+```
+
+#### Production Build
+
+```bash
+# Build all services
+cd GenKit && bun run build && cd ..
+cd SlackBolt && bun run build && cd ..
+
+# Start built services
+cd GenKit && bun run start & cd ..
+cd SlackBolt && bun run start & cd ..
+```
+
+### Slack App Setup
+
+Using App Manifest
+
+The [`slack_app_manifest.json`](./slack_app_manifest.json) file contains all the basic necessary configuration for your Slack app
+
+## License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+## Author
+
+Neo Kusanagi - Copyright (c) 2025
+</file>
+
+<file path="GenKit/src/index.ts">
+import 'dotenv/config';
+import { genkit, z, Document } from 'genkit';
+import { liteLlm } from './plugin/litellm.js';
+import { startFlowServer } from '@genkit-ai/express';
+import { organizeMessages } from './genkit/flowHandler.js';
+import { createMcpHost } from '@genkit-ai/mcp';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { logger } from 'genkit/logging';
+
+// Set the desired log level
+logger.setLogLevel('debug');
+
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { LangfuseSpanProcessor } from "@langfuse/otel";
+import { googleAI } from '@genkit-ai/google-genai';
+import { MessageContentsSchema } from './types.js';
+import genkitEval, { GenkitMetric } from '@genkit-ai/evaluator';
+import { ollama } from 'genkitx-ollama';
+
+// new NodeSDK({
+//   spanProcessors: [new LangfuseSpanProcessor()],
+// }).start();
+
+async function startGenkitFlow() {
+  const ai = genkit({
+    plugins: [
+      googleAI(),
+      liteLlm(),
+      ollama({
+        models: [
+          {
+            name: 'gemma3:27b-it-qat',
+            type: 'chat',
+          },
+        ],
+        embedders: [
+          {
+            name: 'embeddinggemma:300m',
+            dimensions: 768,
+          },
+        ],
+        serverAddress: 'http://127.0.0.1:11434',
+      }),
+      genkitEval({
+        judge: ollama.model('gemma3:27b-it-qat'),
+        embedder: ollama.embedder('embeddinggemma:300m'),
+        metrics: [
+          GenkitMetric.FAITHFULNESS, 
+          GenkitMetric.ANSWER_RELEVANCY, 
+          GenkitMetric.MALICIOUSNESS
+        ],
+      }),
+    ],
+  });
+
+  const host = createMcpHost(JSON.parse(readFileSync(join(process.cwd(), 'config/mcp-config.json'), 'utf-8')));
+
+  const SlackMessageContentsSchema = ai.defineSchema('SlackMessageContentsSchema', MessageContentsSchema);
+  const SlackBotPromptInputSchema = ai.defineSchema('SlackBotPromptInputSchema', z.object({
+    botUserId: z.string(),
+    prompt: z.array(z.string())
+  }));
+
+  const dummyRetriever = ai.defineRetriever(
+    {
+      name: 'dummyRetriever',
+    },
+    async (i) => {
+      const fact = `
+      在浩瀚的宇宙中，太陽靜靜燃燒着，它是一顆黃矮星，屬於主序星的一員。正是這顆恆星，為地球提供了光與熱，使生命得以誕生與延續。太陽的能量讓海洋蒸發、雨水降落，推動了地球上無盡的循環。
+      而說到生命，就不得不提到一切生命的基礎——水。它的化學式是 H₂O，簡單卻蘊藏著深奧的奧秘。由兩個氫原子與一個氧原子組成的分子，構成了地球上最珍貴的液體，滋養著無數生物，也塑造了人類文明的發展。
+      生命進化至人類，體內的密碼被寫進了46條染色體之中，也就是23對。這些微小的基因組成，決定了我們的外貌、能力與遺傳特徵。從最初的單細胞到如今能夠思考宇宙的人類，這段旅程正是自然與時間共同編織的奇蹟。
+      人類不僅探索自身，也探索宇宙的奧祕。愛因斯坦提出的著名方程式 E=mc²，揭示了質量與能量之間深刻的關聯。這個簡潔的公式，打開了現代物理的大門，也讓我們理解到宇宙中每一顆星星的能量來源。
+      在這個知識與科技交織的時代，我們腳下的土地——台灣，以台北為首都，成為連結傳統與創新的城市。這片土地上的人們，從學習宇宙的運行到探索生命的奧祕，正以智慧與努力，延續著人類對真理的追尋。
+      `;
+      // Just return facts as documents.
+      return { documents: [Document.fromText(fact)] };
+    },
+  );
+
+  const chatFlow = ai.defineFlow({
+    name: 'chatFlow',
+    inputSchema: z.object({
+      messages: z.array(z.object({
+        text: z.string(),
+        user: z.string(),
+        ts: z.string(),
+      })),
+    }),
+    outputSchema: z.object({
+      text: MessageContentsSchema,
+      traceId: z.string(),
+      usage: z.object({
+        inputTokens: z.number(),
+        thoughtsTokens: z.number(),
+        outputTokens: z.number(),
+      })
+    })
+  },
+    async ({ messages }, { sendChunk, trace }) => {
+      const factDocs = await ai.retrieve({
+        retriever: dummyRetriever,
+        query: "",
+      });
+      const { newMessages, history } = organizeMessages(messages);
+      console.log('newMessages: ', JSON.stringify(newMessages, null, 2));
+      console.log('history: ', JSON.stringify(history, null, 2));
+      const tools = await host.getActiveTools(ai);
+      const resources = await host.getActiveResources(ai);
+      let inputTokens = 0;
+      let thoughtsTokens = 0;
+      let outputTokens = 0;
+      const { stream, response } = ai.prompt<typeof SlackBotPromptInputSchema, typeof SlackMessageContentsSchema>('talk_a_joke').stream({
+        botUserId: process.env['SLACK_BOT_USER_ID']!,
+        prompt: newMessages,
+      }, {
+        docs: factDocs,
+        messages: history,
+        tools,
+        resources,
+        toolChoice: 'auto',
+        use: [
+          async (req, next) => {
+            try {
+              const result = await next(req);
+              console.log('result: ', JSON.stringify(result, null, 2));
+              inputTokens += result.usage?.inputTokens ?? 0;
+              thoughtsTokens += result.usage?.thoughtsTokens ?? 0;
+              outputTokens += result.usage?.outputTokens ?? 0;
+              return result;
+            } catch (error) {
+              return { message: { content: [{ text: `error: ${error}` }], role: 'model' } };
+            }
+          }
+        ],
+        metadata: {
+          trace_id: trace.traceId,
+        }
+      });
+
+      for await (const chunk of stream) {
+        console.log('chunk1: ', JSON.stringify(chunk, null, 2));
+        for (const content of chunk.content) {
+          if (content.reasoning) {
+            sendChunk(chunk.reasoning);
+          }
+        }
+      }
+
+      const result = await response;
+
+      console.log('result: ', JSON.stringify(result, null, 2));
+
+      return {
+        text: result.output!,
+        traceId: trace.traceId,
+        usage: {
+          inputTokens,
+          thoughtsTokens,
+          outputTokens,
+        },
+      };
+    }
+  );
+
+  const port = process.env['GENKIT_PORT'] || 3400;
+  startFlowServer({
+    flows: [chatFlow],
+    port: Number(port),
+  });
+
+  console.log(`GenKit Flow Server started on port ${port}`);
+}
+
+await startGenkitFlow().catch(console.error);
+</file>
+
+<file path="GenKit/package.json">
+{
+  "name": "ithelp-genkit-service",
+  "main": "dist/index.js",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "genkit start -- bun run --env-file=../.env --watch src/index.ts",
+    "build": "bun build --compile --production --target=bun --outfile=dist/genkit-service ./src/index.ts",
+    "start": "./dist/genkit-service"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.9",
+    "genkit-cli": "^1.21.0"
+  },
+  "dependencies": {
+    "@genkit-ai/compat-oai": "^1.21.0",
+    "@genkit-ai/evaluator": "^1.21.0",
+    "@genkit-ai/express": "^1.21.0",
+    "@genkit-ai/google-genai": "^1.21.0",
+    "@genkit-ai/mcp": "^1.21.0",
+    "@langfuse/otel": "^4.2.0",
+    "@opentelemetry/sdk-node": "^0.205.0",
+    "@vartoso/kql-to-dsl": "^0.2.1",
+    "dotenv": "^17.2.3",
+    "genkitx-ollama": "^1.21.0",
+    "rison-node": "^2.1.1"
+  }
+}
+</file>
+
+<file path="docker-compose.yml">
+services:
+  # genkit-service:
+  #   build:
+  #     context: ./GenKit
+  #     dockerfile: Dockerfile
+  #   container_name: genkit-service
+  #   environment:
+  #     - SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
+  #     - LITELLM_API_URL=http://litellm:4000
+  #     - LITELLM_API_KEY=${LITELLM_API_KEY}
+  #     - LANGFUSE_BASE_URL=http://langfuse-web:3000
+  #     - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
+  #     - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - playwright-mcp
+  #     - litellm
+  #     - langfuse-web
+
+  # slack-service:
+  #   build:
+  #     context: ./SlackBolt
+  #     dockerfile: Dockerfile
+  #   container_name: slack-service
+  #   environment:
+  #     - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+  #     - SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
+  #     - GENKIT_SERVICE_URL=http://genkit-service:3400
+  #   depends_on:
+  #     - genkit-service
+  #   restart: unless-stopped
+
+  playwright-mcp:
+    image: mcr.microsoft.com/playwright/mcp
+    ports:
+      - "8931:8931"
+    entrypoint: ["node"]
+    command: ["cli.js", "--headless", "--browser", "chromium", "--no-sandbox", "--port", "8931"]
+    restart: always
+
+  # elasticsearch-mcp:
+  #   image: docker.elastic.co/mcp/elasticsearch
+  #   environment:
+  #     - ES_URL=${ES_URL}
+  #     - ES_API_KEY=${ES_API_KEY}
+  #   ports:
+  #     - "8080:8080"
+  #   command: ["http"]
+  #   restart: unless-stopped
+
+    # grafana-mcp:
+    #   image: mcp/grafana
+    #   ports:
+    #     - "8000:8000"
+    #   environment:
+    #     GRAFANA_URL: ${GRAFANA_URL}
+    #     GRAFANA_SERVICE_ACCOUNT_TOKEN: ${GRAFANA_SERVICE_ACCOUNT_TOKEN}
+    #   command: ["-t", "streamable-http"]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    ports:
+      - "4000:4000" # Map the container port to the host, change the host port if necessary
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/postgres
+      - STORE_MODEL_IN_DB=True # allows adding models to proxy via UI
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
+      - LITELLM_SALT_KEY=${LITELLM_SALT_KEY}
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:  # Defines the health check configuration for the container
+      test: [ "CMD-SHELL", "wget --no-verbose --tries=1 http://localhost:4000/health/liveliness || exit 1" ]  # Command to execute for health check
+      interval: 30s  # Perform health check every 30 seconds
+      timeout: 10s   # Health check command times out after 10 seconds
+      retries: 3     # Retry up to 3 times if health check fails
+      start_period: 40s  # Wait 40 seconds after container start before beginning health checks
+
+  postgres:
+    image: docker.io/postgres:${POSTGRES_VERSION:-17}
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres # CHANGEME
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  # langfuse-worker:
+  #   image: docker.io/langfuse/langfuse-worker:3
+  #   restart: always
+  #   depends_on: &langfuse-depends-on
+  #     postgres:
+  #       condition: service_healthy
+  #     minio:
+  #       condition: service_healthy
+  #     redis:
+  #       condition: service_healthy
+  #     clickhouse:
+  #       condition: service_healthy
+  #   environment: &langfuse-worker-env
+  #     NEXTAUTH_URL: http://localhost:3000
+  #     DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres # CHANGEME
+  #     SALT: "mysalt" # CHANGEME
+  #     ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000" # CHANGEME: generate via `openssl rand -hex 32`
+  #     TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-true}
+  #     LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: ${LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES:-true}
+  #     CLICKHOUSE_MIGRATION_URL: ${CLICKHOUSE_MIGRATION_URL:-clickhouse://clickhouse:9000}
+  #     CLICKHOUSE_URL: ${CLICKHOUSE_URL:-http://clickhouse:8123}
+  #     CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+  #     CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse} # CHANGEME
+  #     CLICKHOUSE_CLUSTER_ENABLED: ${CLICKHOUSE_CLUSTER_ENABLED:-false}
+  #     LANGFUSE_USE_AZURE_BLOB: ${LANGFUSE_USE_AZURE_BLOB:-false}
+  #     LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
+  #     LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_EVENT_UPLOAD_REGION:-auto}
+  #     LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID:-minio}
+  #     LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY:-miniosecret} # CHANGEME
+  #     LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: ${LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT:-http://minio:9000}
+  #     LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE:-true}
+  #     LANGFUSE_S3_EVENT_UPLOAD_PREFIX: ${LANGFUSE_S3_EVENT_UPLOAD_PREFIX:-events/}
+  #     LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
+  #     LANGFUSE_S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_MEDIA_UPLOAD_REGION:-auto}
+  #     LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID:-minio}
+  #     LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY:-miniosecret} # CHANGEME
+  #     LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:9090}
+  #     LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE:-true}
+  #     LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: ${LANGFUSE_S3_MEDIA_UPLOAD_PREFIX:-media/}
+  #     LANGFUSE_S3_BATCH_EXPORT_ENABLED: ${LANGFUSE_S3_BATCH_EXPORT_ENABLED:-false}
+  #     LANGFUSE_S3_BATCH_EXPORT_BUCKET: ${LANGFUSE_S3_BATCH_EXPORT_BUCKET:-langfuse}
+  #     LANGFUSE_S3_BATCH_EXPORT_PREFIX: ${LANGFUSE_S3_BATCH_EXPORT_PREFIX:-exports/}
+  #     LANGFUSE_S3_BATCH_EXPORT_REGION: ${LANGFUSE_S3_BATCH_EXPORT_REGION:-auto}
+  #     LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_ENDPOINT:-http://minio:9000}
+  #     LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT:-http://localhost:9090}
+  #     LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: ${LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID:-minio}
+  #     LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: ${LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY:-miniosecret} # CHANGEME
+  #     LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: ${LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE:-true}
+  #     LANGFUSE_INGESTION_QUEUE_DELAY_MS: ${LANGFUSE_INGESTION_QUEUE_DELAY_MS:-}
+  #     LANGFUSE_INGESTION_CLICKHOUSE_WRITE_INTERVAL_MS: ${LANGFUSE_INGESTION_CLICKHOUSE_WRITE_INTERVAL_MS:-}
+  #     REDIS_HOST: ${REDIS_HOST:-redis}
+  #     REDIS_PORT: ${REDIS_PORT:-6379}
+  #     REDIS_AUTH: ${REDIS_AUTH:-myredissecret} # CHANGEME
+  #     REDIS_TLS_ENABLED: ${REDIS_TLS_ENABLED:-false}
+  #     REDIS_TLS_CA: ${REDIS_TLS_CA:-/certs/ca.crt}
+  #     REDIS_TLS_CERT: ${REDIS_TLS_CERT:-/certs/redis.crt}
+  #     REDIS_TLS_KEY: ${REDIS_TLS_KEY:-/certs/redis.key}
+  #     EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
+  #     SMTP_CONNECTION_URL: ${SMTP_CONNECTION_URL:-}
+
+  # langfuse-web:
+  #   image: docker.io/langfuse/langfuse:3
+  #   restart: always
+  #   depends_on: *langfuse-depends-on
+  #   ports:
+  #     - 3000:3000
+  #   environment:
+  #     <<: *langfuse-worker-env
+  #     NEXTAUTH_SECRET: mysecret # CHANGEME
+  #     LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+  #     LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-}
+  #     LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+  #     LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-}
+  #     LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-}
+  #     LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+  #     LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-johndoe@example.com}
+  #     LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-langfuse}
+  #     LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-password}
+
+  # clickhouse:
+  #   image: docker.io/clickhouse/clickhouse-server
+  #   restart: always
+  #   user: "101:101"
+  #   environment:
+  #     CLICKHOUSE_DB: default
+  #     CLICKHOUSE_USER: clickhouse
+  #     CLICKHOUSE_PASSWORD: clickhouse # CHANGEME
+  #   volumes:
+  #     - clickhouse_data:/var/lib/clickhouse
+  #     - clickhouse_logs:/var/log/clickhouse-server
+  #   healthcheck:
+  #     test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+  #     interval: 5s
+  #     timeout: 5s
+  #     retries: 10
+  #     start_period: 1s
+
+  # minio:
+  #   image: docker.io/minio/minio
+  #   restart: always
+  #   entrypoint: sh
+  #   # create the 'langfuse' bucket before starting the service
+  #   command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+  #   environment:
+  #     MINIO_ROOT_USER: minio
+  #     MINIO_ROOT_PASSWORD: miniosecret # CHANGEME
+  #   volumes:
+  #     - minio_data:/data
+  #   healthcheck:
+  #     test: ["CMD", "mc", "ready", "local"]
+  #     interval: 1s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 1s
+
+  # redis:
+  #   image: docker.io/redis:7
+  #   restart: always
+  #   # CHANGEME: row below to secure redis password
+  #   command: >
+  #     --requirepass ${REDIS_AUTH:-myredissecret}
+  #   healthcheck:
+  #     test: ["CMD", "redis-cli", "ping"]
+  #     interval: 3s
+  #     timeout: 10s
+  #     retries: 10
+
+
+
+volumes:
+  postgres_data:
+    driver: local
+  clickhouse_data:
+    driver: local
+  clickhouse_logs:
+    driver: local
+  minio_data:
+    driver: local
 </file>
 
 <file path="package.json">
@@ -957,9 +1847,30 @@ GENKIT_SERVICE_URL=${GENKIT_SERVICE_URL}
     "dev": "concurrently \"cd GenKit && bun run dev\" \"cd SlackBolt && bun run dev\""
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "concurrently": "^9.2.1"
   }
 }
+</file>
+
+<file path="template.env">
+# For Slack Bolt
+SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}
+SLACK_APP_TOKEN=${SLACK_APP_TOKEN}
+GENKIT_SERVICE_URL=http://localhost:3400
+LANGFUSE_URL=${LANGFUSE_URL}
+LANGFUSE_PROJECT_ID=${LANGFUSE_PROJECT_ID}
+
+# For GenKit
+SLACK_BOT_USER_ID=${SLACK_BOT_USER_ID}
+LITELLM_API_URL=http://localhost:4000
+LITELLM_API_KEY=${LITELLM_API_KEY}
+LANGFUSE_BASE_URL=http://localhost:3000
+LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
+LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
+
+# For LiteLLM
+LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY}
+LITELLM_SALT_KEY=${LITELLM_SALT_KEY}
 </file>
 
 </files>
